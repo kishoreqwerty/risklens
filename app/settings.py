@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +29,18 @@ class Settings(BaseSettings):
     model_feature_max_lag_seconds: int = Field(default=60, ge=0, le=3600)
     # Fall back (invalid_features) rather than truncate when history is larger than this.
     model_history_max_rows: int = Field(default=2000, ge=1, le=100000)
+    # Feature history source for scoring (Phase 3). postgres is the default and the
+    # fallback-free Phase 2 path. redis uses the streaming feature store, with an explicit
+    # stale/missing fallback to rule-only decisions.
+    feature_source: Literal["postgres", "redis"] = "postgres"
+    # Optional shadow source: computed and recorded in events, never used for decisions.
+    feature_shadow_source: Literal["", "redis"] = ""
+    redis_url: str = "redis://redis:6379/0"
+    redis_timeout_ms: int = Field(default=100, ge=10, le=5000)
+    feature_store_prefix: str = Field(default="rl:feat", pattern=r"^[A-Za-z0-9_.:-]+$")
+    feature_late_margin_seconds: int = Field(default=7 * 86400, ge=0, le=90 * 86400)
+    feature_watermark_grace_seconds: float = Field(default=1.0, ge=0, le=60)
+    kafka_topic_partitions: int = Field(default=6, ge=1, le=256)
 
     @field_validator("model_bundle_path", "model_fraud_review_threshold", "model_anomaly_review_threshold",
                      mode="before")

@@ -6,3 +6,6 @@ pydantic-settings==2.16.3
 numpy==2.5.5
 scikit-learn==1.9.1
 xgboost-cpu==3.4.1
+# Streaming (Phase 3): Kafka client (librdkafka) and Redis client.
+confluent-kafka==2.16.2
+redis==8.2.0

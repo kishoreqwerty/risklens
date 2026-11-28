@@ -153,6 +153,8 @@ def create_app(settings: Settings | None = None):
                     # Feature values used for scoring (null when not scored), for audit and
                     # training/serving skew monitoring. Not returned in API responses.
                     "model_features": outcome.features,
+                    # Optional shadow feature source result (Phase 3); null when disabled.
+                    "shadow_features": outcome.shadow,
                 }
                 connection.execute(
                     "INSERT INTO outbox_events (id,merchant_id,transaction_id,event_type,schema_version,payload) "

@@ -1,6 +1,6 @@
 # RiskLens
 
-RiskLens is a fraud decision and investigation platform for risk analysts. This checkpoint completes Phases 1 and 2 as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
+RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–3 are implemented as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
 
 ## Status
 
@@ -8,7 +8,8 @@ RiskLens is a fraud decision and investigation platform for risk analysts. This 
 |---|---|
 | 1. Transaction API, rules, persistence, idempotency, outbox | Complete, verified with the PostgreSQL integration suite and the simulator |
 | 2. Data contract, models, API scoring | Complete. Training, evaluation, versioning and API scoring work. Isolation Forest stays in shadow mode |
-| 3–8 | Specifications only; not started |
+| 3. Kafka outbox publishing, review cases, Redis features | Implemented and verified against real Kafka, Redis and PostgreSQL. Redis features run in shadow mode; PostgreSQL stays the serving feature source |
+| 4–8 | Specifications only; not started |
 
 Current verified results, limitations and reproduction commands: docs/STATUS.md. Model results: docs/MODEL_REPORT.md. Data provenance: docs/DATA_CARD.md.
 
@@ -31,11 +32,17 @@ Phase 2:
 - Optional API scoring. XGBoost can escalate an otherwise allowed transaction to review. The Isolation Forest anomaly score is recorded in **shadow mode only**. Every decision carries a `model_assessment` with its model provenance, or an explicit rule-only fallback reason.
 - Dataset replay tool for controlled API scoring checks.
 
+Phase 3:
+- Outbox publisher to Kafka: acknowledged-then-marked, safe with concurrent publishers, at-least-once delivery (duplicates possible and handled), partitioned by merchant + account.
+- Review-case consumer: exactly one durable case per review or simulated-block transaction, enforced by database constraints. Offsets are committed after the database commit; merchant integrity is checked; decision, simulated action and analyst disposition are kept separate. Includes a reconciliation command.
+- Redis feature store and worker implementing the same feature contract from prior account events. Atomic deduplication, an explicit late-event and retention policy, applied watermarks, and an automatic rebuild from PostgreSQL after data loss.
+- Configurable feature source (`FEATURE_SOURCE=postgres|redis`) and Redis shadow mode, with explicit stale/missing-feature fallback to rule-only decisions.
+
 Runtime model providers: models are trained and served locally with XGBoost 3.4.1 (CPU build) and scikit-learn 1.9.1. No external model API is called in Phases 1–2.
 
 ## Planned
 
-Kafka, Redis features, an OpenAI-backed LangGraph investigation agent, RAG, React dashboard, evaluation, monitoring, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
+An OpenAI-backed LangGraph investigation agent, RAG, React dashboard, evaluation, monitoring, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
 
 ## Start locally
 
@@ -65,9 +72,12 @@ The default 30 transactions produce 10 allow, 10 review, and 10 simulated block 
 docker compose exec db createdb -U risklens risklens_test
 docker compose exec api python -c "import os, subprocess; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); subprocess.run(['pytest','-q'],env=env,check=True)"
 docker compose exec api ruff check .
+# Phase 3 infrastructure tests need Kafka and Redis (Redis database 15 is reserved for tests):
+docker compose --profile streaming up -d --wait kafka redis
+docker compose exec -e TEST_KAFKA_BOOTSTRAP_SERVERS=kafka:9092 -e TEST_REDIS_URL=redis://redis:6379/15 api python -c "import os, subprocess; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); subprocess.run(['pytest','-q','-rs'],env=env,check=True)"
 ```
 
-Create the test database only once. If it already exists, run the next command. Tests clean up only their own uniquely identified merchant records. Without TEST_DATABASE_URL, database integration tests skip.
+Create the test database only once. If it already exists, run the next command. Tests clean up only their own uniquely identified merchant records. Without TEST_DATABASE_URL, database integration tests skip; without TEST_KAFKA_BOOTSTRAP_SERVERS and TEST_REDIS_URL, the streaming tests skip. `-rs` lists any skips.
 
 The development image sets `RUFF_CACHE_DIR=/tmp/ruff-cache` and `PYTEST_ADDOPTS="-o cache_dir=/tmp/pytest-cache"`, so checks inside the container write caches to `/tmp` instead of the source tree. Rebuild after pulling a Dockerfile change: `docker compose build api && docker compose up -d --wait api`. When running checks on the host instead, export the same two variables first.
 
@@ -76,7 +86,7 @@ docker compose logs --tail=100 api
 docker compose stop
 ```
 
-`stop` preserves data. Normal restart is `docker compose up -d --wait`. Avoid deleting the database volume unless you deliberately want to discard local data.
+`stop` preserves data in configured persistent volumes (the PostgreSQL volume `postgres_data`). Redis feature state is in memory only and is rebuilt from PostgreSQL after a restart; see docs/OPERATIONS.md for what Kafka and Redis keep. Normal restart is `docker compose up -d --wait`. Avoid deleting the database volume unless you deliberately want to discard local data.
 
 ## Train fraud models (Phase 2, offline)
 
@@ -117,6 +127,18 @@ docker compose --profile ml run --rm --no-deps trainer python -m scripts.replay_
 ```
 
 Size options: `--accounts` (default 40), `--start` (2020-07-01T00:00:00Z), `--days` (7) and `--seed`. The 30 days before the start are replayed first as history. Results go to `artifacts/replays/<run_id>/`: `summary.json`, `requests.jsonl`, and `labels.csv`, which holds labels that are never sent to the API. Without a bundle, decisions are rule-only and record `model_assessment.status = "unavailable"`. After pulling this version, run the migration command again (`docker compose run --rm api python -m app.database`): migration 002 adds indexed history columns and leaves stored decisions and events unchanged.
+
+## Streaming (Phase 3)
+
+```sh
+docker compose run --rm api python -m app.database                     # migration 003
+docker compose --profile streaming up -d --wait kafka redis
+docker compose --profile streaming up -d publisher case-consumer feature-worker
+docker compose --profile ml run --rm --no-deps trainer python -m scripts.streaming_report
+docker compose --profile streaming stop publisher case-consumer feature-worker kafka redis
+```
+
+Redis shadow mode (decisions still use PostgreSQL features): `FEATURE_SHADOW_SOURCE=redis docker compose up -d --wait api`. The Redis feature source (`FEATURE_SOURCE=redis`) is implemented but not recommended yet. See docs/STATUS.md for the measured fallback rate, and docs/OPERATIONS.md for recovery.
 
 ## Configuration
 

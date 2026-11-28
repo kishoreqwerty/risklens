@@ -23,6 +23,11 @@ services:
       # Empty means rule-only decisions. Set in the shell or .env, e.g.
       # MODEL_BUNDLE_PATH=artifacts/models/<model_version>
       MODEL_BUNDLE_PATH: ${MODEL_BUNDLE_PATH:-}
+      # Phase 3 feature sources. Defaults keep Phase 2 behavior (PostgreSQL, no shadow).
+      FEATURE_SOURCE: ${FEATURE_SOURCE:-postgres}
+      FEATURE_SHADOW_SOURCE: ${FEATURE_SHADOW_SOURCE:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-6}
     volumes:
       # Trained bundles are mounted read-only, never baked into the image.
       - ./artifacts:/app/artifacts:ro
@@ -51,5 +56,76 @@ services:
     volumes:
       - ./data:/app/data:ro
       - ./artifacts:/app/artifacts
+  # ---- Phase 3 streaming (profile "streaming") ------------------------------------
+  kafka:
+    image: apache/kafka:4.1.1
+    profiles: [streaming]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topics are created explicitly with LogAppendTime (streaming/kafka.py).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    # Not published to the host. Data lives in the container; `docker compose down`
+    # discards it (see docs/OPERATIONS.md for recovery).
+    healthcheck:
+      test: [CMD-SHELL, "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+  redis:
+    image: redis:8.2.3
+    profiles: [streaming]
+    # Derived cache only: no persistence (rebuilt from PostgreSQL after a restart) and
+    # noeviction, so a full Redis rejects writes instead of silently dropping history.
+    command: [redis-server, --save, "", --appendonly, "no", --maxmemory-policy, noeviction]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  publisher:
+    build: .
+    profiles: [streaming]
+    command: [python, -m, streaming.publisher]
+    env_file: [.env]
+    environment: &streaming_env
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-6}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    depends_on:
+      db: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+    restart: unless-stopped
+  case-consumer:
+    build: .
+    profiles: [streaming]
+    command: [python, -m, streaming.cases]
+    env_file: [.env]
+    environment: *streaming_env
+    depends_on:
+      db: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+    restart: unless-stopped
+  feature-worker:
+    build: .
+    profiles: [streaming]
+    command: [python, -m, streaming.features]
+    env_file: [.env]
+    environment: *streaming_env
+    depends_on:
+      db: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
 volumes:
   postgres_data:

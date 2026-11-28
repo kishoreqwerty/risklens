@@ -1,0 +1,125 @@
+"""Shared Kafka consumer loop with commit-after-success semantics.
+
+For each message: handle it (the handler's database and/or Redis work must be complete
+and durable when it returns), then commit that message's offset synchronously. A crash
+after the handler and before the commit causes redelivery; handlers are idempotent.
+
+EventError (permanent: malformed, unsupported, tenant mismatch) is dead-lettered in
+PostgreSQL and its offset committed, so it cannot block the partition. Transient errors
+(database or Redis unavailable) are retried in place with backoff, without committing.
+"""
+
+import contextlib
+import logging
+import threading
+import time
+
+import psycopg
+import redis
+from confluent_kafka import Consumer, KafkaError, KafkaException
+
+from streaming.kafka import EventError, consumer_config
+
+log = logging.getLogger("risklens.consumer")
+TRANSIENT = (psycopg.OperationalError, redis.ConnectionError, redis.TimeoutError)
+
+
+class Database:
+    """One reconnecting PostgreSQL connection for a consumer process."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.connection = None
+
+    def get(self):
+        if self.connection is None or self.connection.closed:
+            from psycopg.rows import dict_row
+
+            self.connection = psycopg.connect(
+                self.settings.database_url, connect_timeout=self.settings.db_connect_timeout,
+                options=f"-c statement_timeout={self.settings.db_statement_timeout_ms}", row_factory=dict_row,
+                autocommit=True,
+            )
+        return self.connection
+
+    def reset(self):
+        if self.connection is not None:
+            with contextlib.suppress(Exception):  # closing an already broken connection
+                self.connection.close()
+        self.connection = None
+
+    def close(self):
+        self.reset()
+
+
+def dead_letter(database: Database, name: str, message, error: Exception):
+    connection = database.get()
+    raw = message.value().decode(errors="replace")[:20000] if message.value() else None
+    connection.execute(
+        "INSERT INTO consumer_dead_letters (consumer, topic, kafka_partition, kafka_offset, error, raw_value) "
+        "VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+        (name, message.topic(), message.partition(), message.offset(), str(error)[:1000], raw),
+    )
+
+
+def run_consumer(name: str, settings, group_id: str, handler, stop: threading.Event, database: Database, *,
+                 on_tick=None, tick_seconds: float = 1.0, before_commit=None, idle_exit_polls: int | None = None,
+                 max_messages: int | None = None) -> dict:
+    """Consume settings.kafka_topic until stopped.
+
+    `on_tick(consumer)` runs whenever a poll returns nothing and at least every
+    `tick_seconds` while messages keep arriving, so per-partition housekeeping (such as
+    caught-up watermarks for idle partitions) also happens under sustained traffic.
+    `before_commit(message)` is a test hook that runs after the handler succeeded and
+    before the offset commit."""
+    consumer = Consumer(consumer_config(settings, group_id))
+    consumer.subscribe([settings.kafka_topic])
+    totals = {"processed": 0, "dead_lettered": 0, "retries": 0}
+    idle = 0
+    last_tick = time.monotonic()
+    try:
+        while not stop.is_set():
+            message = consumer.poll(settings.consumer_poll_seconds)
+            if on_tick is not None and (message is None or time.monotonic() - last_tick >= tick_seconds):
+                on_tick(consumer)
+                last_tick = time.monotonic()
+            if message is None:
+                idle += 1
+                if idle_exit_polls is not None and idle >= idle_exit_polls:
+                    break
+                continue
+            if message.error():
+                if message.error().code() == KafkaError._PARTITION_EOF:
+                    continue
+                if message.error().fatal():
+                    raise KafkaException(message.error())
+                log.warning("Kafka error: %s", message.error())
+                continue
+            idle = 0
+            backoff = 0.2
+            while True:
+                try:
+                    handler(message)
+                    break
+                except EventError as error:
+                    log.warning("Dead-lettering %s[%d]@%d: %s", message.topic(), message.partition(),
+                                message.offset(), error)
+                    dead_letter(database, name, message, error)
+                    totals["dead_lettered"] += 1
+                    break
+                except TRANSIENT:
+                    log.warning("Transient failure; retrying in %.1fs", backoff, exc_info=True)
+                    database.reset()
+                    totals["retries"] += 1
+                    if stop.wait(backoff):
+                        return totals  # stop without committing: the message will be redelivered
+                    backoff = min(backoff * 2, 30)
+            if before_commit is not None:
+                before_commit(message)
+            consumer.commit(message=message, asynchronous=False)
+            totals["processed"] += 1
+            if max_messages is not None and totals["processed"] >= max_messages:
+                break
+    finally:
+        consumer.close()  # auto-commit is off, so closing never commits offsets
+    return totals

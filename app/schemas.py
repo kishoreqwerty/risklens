@@ -31,6 +31,8 @@ class ModelAssessment(BaseModel):
     model_version: str | None = None
     feature_schema_version: str | None = None
     feature_as_of: datetime | None = None
+    # Absent on Phase 2 decisions, which always used PostgreSQL history.
+    feature_source: Literal["postgres", "redis"] | None = None
     fraud_probability: float | None = Field(default=None, ge=0, le=1)
     fraud_review_threshold: float | None = None
     anomaly_score: float | None = None

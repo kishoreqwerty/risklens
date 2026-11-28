@@ -43,10 +43,10 @@ Added in API 0.2.0. It is `null` on decisions stored before model scoring existe
 |---|---|---|
 | `scored` | Features computed from prior information; XGBoost scored | null |
 | `unavailable` | No usable model | `MODEL_NOT_CONFIGURED`, `MODEL_LOAD_FAILED`, `MODEL_SCORING_ERROR` |
-| `stale_features` | The event is more than MODEL_FEATURE_MAX_LAG_SECONDS ahead of the feature snapshot, so recent history may be missing | `FEATURE_SNAPSHOT_BEHIND_EVENT` |
-| `invalid_features` | The transaction or its history is outside the feature contract | `CURRENCY_NOT_IN_FEATURE_CONTRACT`, `CATEGORY_NOT_IN_TRAINING_VOCABULARY`, `HISTORY_LIMIT_EXCEEDED`, `HISTORY_ROW_INVALID`, `NON_FINITE_FEATURE` |
+| `stale_features` | History may be incomplete: the event is more than MODEL_FEATURE_MAX_LAG_SECONDS ahead of the feature snapshot, or (Redis source) the store is unreachable, not initialized, missing a partition watermark, or has not applied all of the account's committed events | `FEATURE_SNAPSHOT_BEHIND_EVENT`, `FEATURE_STORE_UNAVAILABLE`, `FEATURE_STORE_NOT_INITIALIZED`, `FEATURE_WATERMARK_MISSING`, `FEATURE_PIPELINE_BEHIND` |
+| `invalid_features` | The transaction or its history is outside the feature contract | `CURRENCY_NOT_IN_FEATURE_CONTRACT`, `CATEGORY_NOT_IN_TRAINING_VOCABULARY`, `HISTORY_LIMIT_EXCEEDED`, `HISTORY_ROW_INVALID`, `NON_FINITE_FEATURE`, `OUTSIDE_FEATURE_RETENTION` (Redis source) |
 
-`fraud_probability` and `anomaly_score` are `null` whenever they were not computed; they are never reported as zero. `anomaly_score` can also be null on a scored assessment if only the Isolation Forest failed. It is an anomaly score (higher is more unusual), not a probability. `fraud_probability` is an uncalibrated XGBoost score; `fraud_review_threshold` is the cut-off used. `model_version` and `feature_schema_version` are present whenever a bundle is loaded. `feature_as_of` is the time of the history snapshot.
+`fraud_probability` and `anomaly_score` are `null` whenever they were not computed; they are never reported as zero. `anomaly_score` can also be null on a scored assessment if only the Isolation Forest failed. It is an anomaly score (higher is more unusual), not a probability. `fraud_probability` is an uncalibrated XGBoost score; `fraud_review_threshold` is the cut-off used. `model_version` and `feature_schema_version` are present whenever a bundle is loaded. `feature_as_of` is the time of the history snapshot. `feature_source` (`postgres` or `redis`, added in Phase 3; absent on earlier decisions) names where history came from. For the Redis source, `feature_as_of` is the applied watermark: every event Kafka appended before it has been applied.
 
 ### Decision policy
 
@@ -78,4 +78,8 @@ Version 1 contains event_id, schema_version, event_type, merchant_id, account_id
 
 Version 2 contains the same fields, plus `decision.model_assessment` and `model_features`. `model_features` holds the txn-features-v1 numeric values used for scoring, or null when not scored. These values appear in events (for audit and skew monitoring) but not in API responses.
 
-Consumers must branch on schema_version. Partition future Kafka events using merchant_id plus account_id. Use event_id for deduplication. No publisher runs in Phase 1.
+Since Phase 3, version-2 events also carry an optional `shadow_features` object, which is null unless FEATURE_SHADOW_SOURCE is set: `{source, status (fresh | stale | invalid | unavailable), fallback_reason, feature_as_of, values}`. It is never used for the decision. The field is additive; consumers that ignore unknown fields are unaffected.
+
+Kafka delivery (topic `risklens.transaction-decided`, key `[merchant_id, account_id]`, headers `event_id`, `schema_version`, `event_type`) is at least once. The same event can arrive more than once, and one account's events arrive in publish order, not event-time order. Consumers must deduplicate by event_id.
+
+Consumers must branch on schema_version. 

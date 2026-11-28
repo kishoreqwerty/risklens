@@ -43,6 +43,7 @@ class BundleValidationError(ValueError):
 class ScoringOutcome:
     assessment: ModelAssessment
     features: dict[str, float] | None = None
+    shadow: dict | None = None
 
 
 def load_serving_bundle(path):
@@ -79,15 +80,123 @@ def manifest_threshold(manifest: dict, name: str) -> float:
     return float(value)
 
 
+@dataclass(frozen=True)
+class HistoryResult:
+    """Prior events for one transaction, or the reason they cannot be used."""
+
+    source: str
+    as_of: datetime | None = None
+    history: list[PriorTransaction] | None = None
+    status: str | None = None  # None when usable; otherwise stale_features or invalid_features
+    reason: str | None = None
+
+
+class PostgresHistory:
+    """Phase 2 source: committed rows of the transactions table (commit-visible history)."""
+
+    name = "postgres"
+
+    def __init__(self, max_lag_seconds: int, max_rows: int):
+        self.max_lag_seconds = max_lag_seconds
+        self.max_rows = max_rows
+
+    def fetch(self, connection, merchant_id: str, transaction: TransactionInput) -> HistoryResult:
+        occurred_at = transaction.occurred_at
+        as_of = connection.execute("SELECT statement_timestamp() AS as_of").fetchone()["as_of"]
+        if (occurred_at - as_of).total_seconds() > self.max_lag_seconds:
+            # Events between feature_as_of and occurred_at are unknown to the snapshot.
+            return HistoryResult(self.name, as_of, status="stale_features", reason="FEATURE_SNAPSHOT_BEHIND_EVENT")
+        event_second = datetime.fromtimestamp(math.floor(occurred_at.timestamp()), UTC)
+        rows = connection.execute(
+            "SELECT occurred_at, request->'amount_minor' AS amount_minor, "
+            "request->>'merchant_category' AS merchant_category FROM transactions "
+            "WHERE merchant_id=%s AND account_id=%s AND occurred_at >= %s AND occurred_at < %s "
+            "ORDER BY occurred_at DESC LIMIT %s",
+            (merchant_id, transaction.account_id, event_second - timedelta(seconds=HISTORY_SECONDS),
+             event_second, self.max_rows + 1),
+        ).fetchall()
+        if len(rows) > self.max_rows:
+            return HistoryResult(self.name, as_of, status="invalid_features", reason="HISTORY_LIMIT_EXCEEDED")
+        history = []
+        for row in rows:
+            amount, category = row["amount_minor"], row["merchant_category"]
+            if type(amount) is not int or amount <= 0 or not isinstance(category, str) or not category:
+                return HistoryResult(self.name, as_of, status="invalid_features", reason="HISTORY_ROW_INVALID")
+            history.append(PriorTransaction(row["occurred_at"], amount, category))
+        return HistoryResult(self.name, as_of, history)
+
+
+class RedisHistory:
+    """Phase 3 source: prior events applied to Redis by the feature worker.
+
+    feature_as_of is the applied watermark W: every event Kafka appended before W has been
+    applied. The account is usable only if none of its committed events in the 30-day
+    window is unpublished or was published at or after W - grace (checked in PostgreSQL
+    inside the request transaction). Otherwise the result is stale_features, never zero
+    activity.
+    """
+
+    name = "redis"
+
+    def __init__(self, store, partitions: int, max_lag_seconds: int, max_rows: int, grace_seconds: float):
+        self.store = store
+        self.partitions = partitions
+        self.max_lag_seconds = max_lag_seconds
+        self.max_rows = max_rows
+        self.grace = timedelta(seconds=grace_seconds)
+
+    def fetch(self, connection, merchant_id: str, transaction: TransactionInput) -> HistoryResult:
+        import redis
+
+        occurred_at = transaction.occurred_at
+        event_second = math.floor(occurred_at.timestamp())
+        window_start = event_second - HISTORY_SECONDS
+        try:
+            if self.store.marker() is None:
+                return HistoryResult(self.name, status="stale_features", reason="FEATURE_STORE_NOT_INITIALIZED")
+            watermark = self.store.watermark(self.partitions)  # read before history: see class docstring
+            if watermark is None:
+                return HistoryResult(self.name, status="stale_features", reason="FEATURE_WATERMARK_MISSING")
+            if (occurred_at - watermark).total_seconds() > self.max_lag_seconds:
+                return HistoryResult(self.name, watermark, status="stale_features",
+                                     reason="FEATURE_SNAPSHOT_BEHIND_EVENT")
+            stored = self.store.history(merchant_id, transaction.account_id, occurred_at, self.max_rows)
+        except redis.RedisError:
+            log.warning("Redis feature store unavailable", exc_info=True)
+            return HistoryResult(self.name, status="stale_features", reason="FEATURE_STORE_UNAVAILABLE")
+        if stored.trimmed_before is not None and window_start < stored.trimmed_before:
+            return HistoryResult(self.name, watermark, status="invalid_features", reason="OUTSIDE_FEATURE_RETENTION")
+        if stored.overflow:
+            return HistoryResult(self.name, watermark, status="invalid_features", reason="HISTORY_LIMIT_EXCEEDED")
+        if stored.invalid:
+            return HistoryResult(self.name, watermark, status="invalid_features", reason="HISTORY_ROW_INVALID")
+        behind = connection.execute(
+            "SELECT count(*) AS n FROM transactions t JOIN outbox_events o ON o.transaction_id = t.id "
+            "WHERE t.merchant_id=%s AND t.account_id=%s AND t.occurred_at >= %s AND t.occurred_at < %s "
+            "AND (o.published_at IS NULL OR o.published_at >= %s)",
+            (merchant_id, transaction.account_id, datetime.fromtimestamp(window_start, UTC),
+             datetime.fromtimestamp(event_second, UTC), watermark - self.grace),
+        ).fetchone()["n"]
+        if behind:
+            return HistoryResult(self.name, watermark, status="stale_features", reason="FEATURE_PIPELINE_BEHIND")
+        return HistoryResult(self.name, watermark, stored.history)
+
+
+SHADOW_STATUS = {"stale_features": "stale", "invalid_features": "invalid"}
+
+
 class ModelService:
     def __init__(self, bundle=None, policy: PolicyConfig | None = None, unavailable_reason: str | None = None,
-                 max_lag_seconds: int = 60, history_max_rows: int = 2000, anomaly_policy_enabled: bool = False):
+                 max_lag_seconds: int = 60, history_max_rows: int = 2000, anomaly_policy_enabled: bool = False,
+                 primary=None, shadow=None):
         self.bundle = bundle
         self.policy = policy
         self.unavailable_reason = unavailable_reason
         self.max_lag_seconds = max_lag_seconds
         self.history_max_rows = history_max_rows
         self.anomaly_policy_enabled = anomaly_policy_enabled
+        self.primary = primary or PostgresHistory(max_lag_seconds, history_max_rows)
+        self.shadow = shadow
 
     @classmethod
     def from_settings(cls, settings):
@@ -96,6 +205,7 @@ class ModelService:
             "history_max_rows": settings.model_history_max_rows,
             "anomaly_policy_enabled": settings.model_anomaly_policy_enabled,
         }
+        options.update(history_sources(settings))
         if settings.model_bundle_path is None:
             log.info("No model bundle configured; decisions are rule-only")
             return cls(unavailable_reason="MODEL_NOT_CONFIGURED", **options)
@@ -117,11 +227,13 @@ class ModelService:
                 raise
             log.error("Model bundle failed to load; decisions are rule-only: %s: %s", type(error).__name__, error)
             return cls(unavailable_reason="MODEL_LOAD_FAILED", **options)
-        log.info("Loaded model %s (fraud threshold %.6g, anomaly policy %s)", bundle.version,
-                 policy.fraud_review_threshold, "enabled" if policy.anomaly_policy_enabled else "shadow")
+        log.info("Loaded model %s (fraud threshold %.6g, anomaly policy %s, feature source %s, shadow %s)",
+                 bundle.version, policy.fraud_review_threshold,
+                 "enabled" if policy.anomaly_policy_enabled else "shadow", options["primary"].name,
+                 options["shadow"].name if options["shadow"] else "none")
         return cls(bundle=bundle, policy=policy, **options)
 
-    def _fallback(self, status, reason, as_of=None):
+    def _fallback(self, status, reason, as_of=None, source=None, shadow=None):
         provenance = {}
         if self.bundle is not None:
             provenance = {
@@ -129,8 +241,33 @@ class ModelService:
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "fraud_review_threshold": self.policy.fraud_review_threshold,
             }
-        return ScoringOutcome(ModelAssessment(status=status, feature_as_of=as_of, fallback_reason=reason,
-                                              anomaly_policy_enabled=self.anomaly_policy_enabled, **provenance))
+        assessment = ModelAssessment(status=status, feature_as_of=as_of, fallback_reason=reason, feature_source=source,
+                                     anomaly_policy_enabled=self.anomaly_policy_enabled, **provenance)
+        return ScoringOutcome(assessment, shadow=shadow)
+
+    def _shadow(self, connection, merchant_id, transaction) -> dict | None:
+        """Shadow feature source: recorded in the event only, never used for the decision."""
+        if self.shadow is None:
+            return None
+        try:
+            # A savepoint keeps a failing shadow query from aborting the request transaction.
+            with connection.transaction():
+                result = self.shadow.fetch(connection, merchant_id, transaction)
+        except Exception as error:  # noqa: BLE001 - a shadow source must never affect the decision
+            log.warning("Shadow feature source failed: %s", type(error).__name__)
+            return {"source": self.shadow.name, "status": "unavailable", "fallback_reason": "SHADOW_SOURCE_ERROR",
+                    "feature_as_of": None, "values": None}
+        values = None
+        if result.status is None:
+            values = compute_features(transaction.amount_minor, transaction.merchant_category,
+                                      transaction.occurred_at, result.history)
+        return {
+            "source": result.source,
+            "status": SHADOW_STATUS.get(result.status, "fresh"),
+            "fallback_reason": result.reason,
+            "feature_as_of": result.as_of.isoformat() if result.as_of else None,
+            "values": values,
+        }
 
     def assess(self, connection, merchant_id: str, transaction: TransactionInput) -> ScoringOutcome:
         if self.bundle is None:
@@ -141,39 +278,24 @@ class ModelService:
         # would be extrapolation rather than a measured model output.
         if transaction.merchant_category not in self.bundle.preprocessor.categories[:-1]:
             return self._fallback("invalid_features", "CATEGORY_NOT_IN_TRAINING_VOCABULARY")
+        result = self.primary.fetch(connection, merchant_id, transaction)
+        shadow = self._shadow(connection, merchant_id, transaction)
+        if result.status is not None:
+            return self._fallback(result.status, result.reason, result.as_of, result.source, shadow)
+        as_of = result.as_of
         occurred_at = transaction.occurred_at
-        as_of = connection.execute("SELECT statement_timestamp() AS as_of").fetchone()["as_of"]
-        if (occurred_at - as_of).total_seconds() > self.max_lag_seconds:
-            # Events between feature_as_of and occurred_at are unknown to the snapshot.
-            return self._fallback("stale_features", "FEATURE_SNAPSHOT_BEHIND_EVENT", as_of)
-        event_second = datetime.fromtimestamp(math.floor(occurred_at.timestamp()), UTC)
-        rows = connection.execute(
-            "SELECT occurred_at, request->'amount_minor' AS amount_minor, "
-            "request->>'merchant_category' AS merchant_category FROM transactions "
-            "WHERE merchant_id=%s AND account_id=%s AND occurred_at >= %s AND occurred_at < %s "
-            "ORDER BY occurred_at DESC LIMIT %s",
-            (merchant_id, transaction.account_id, event_second - timedelta(seconds=HISTORY_SECONDS),
-             event_second, self.history_max_rows + 1),
-        ).fetchall()
-        if len(rows) > self.history_max_rows:
-            return self._fallback("invalid_features", "HISTORY_LIMIT_EXCEEDED", as_of)
-        history = []
-        for row in rows:
-            amount, category = row["amount_minor"], row["merchant_category"]
-            if type(amount) is not int or amount <= 0 or not isinstance(category, str) or not category:
-                return self._fallback("invalid_features", "HISTORY_ROW_INVALID", as_of)
-            history.append(PriorTransaction(row["occurred_at"], amount, category))
-        features = compute_features(transaction.amount_minor, transaction.merchant_category, occurred_at, history)
+        features = compute_features(transaction.amount_minor, transaction.merchant_category, occurred_at,
+                                    result.history)
         if not all(math.isfinite(value) for value in features.values()):
-            return self._fallback("invalid_features", "NON_FINITE_FEATURE", as_of)
+            return self._fallback("invalid_features", "NON_FINITE_FEATURE", as_of, result.source, shadow)
         matrix = np.array([encode(features, transaction.merchant_category, self.bundle.preprocessor.categories)])
         try:
             probability = float(self.bundle.fraud_probability(matrix)[0])
         except Exception:
             log.exception("XGBoost scoring failed")
-            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of)
+            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of, result.source, shadow)
         if not (math.isfinite(probability) and 0 <= probability <= 1):
-            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of)
+            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of, result.source, shadow)
         try:
             anomaly = float(self.bundle.anomaly_score(matrix)[0])
             anomaly = anomaly if math.isfinite(anomaly) else None
@@ -185,9 +307,29 @@ class ModelService:
             model_version=self.bundle.version,
             feature_schema_version=FEATURE_SCHEMA_VERSION,
             feature_as_of=as_of,
+            feature_source=result.source,
             fraud_probability=probability,
             fraud_review_threshold=self.policy.fraud_review_threshold,
             anomaly_score=anomaly,
             anomaly_policy_enabled=self.anomaly_policy_enabled,
         )
-        return ScoringOutcome(assessment, features)
+        return ScoringOutcome(assessment, features, shadow)
+
+
+def history_sources(settings) -> dict:
+    """Build the primary and optional shadow history sources once per process."""
+    postgres = PostgresHistory(settings.model_feature_max_lag_seconds, settings.model_history_max_rows)
+    redis_source = None
+    if "redis" in (settings.feature_source, settings.feature_shadow_source):
+        import redis
+
+        from app.feature_store import RedisFeatureStore
+
+        timeout = settings.redis_timeout_ms / 1000
+        client = redis.Redis.from_url(settings.redis_url, socket_timeout=timeout, socket_connect_timeout=timeout)
+        store = RedisFeatureStore(client, settings.feature_store_prefix, settings.feature_late_margin_seconds)
+        redis_source = RedisHistory(store, settings.kafka_topic_partitions, settings.model_feature_max_lag_seconds,
+                                    settings.model_history_max_rows, settings.feature_watermark_grace_seconds)
+    primary = redis_source if settings.feature_source == "redis" else postgres
+    shadow = redis_source if settings.feature_shadow_source == "redis" else None
+    return {"primary": primary, "shadow": shadow}

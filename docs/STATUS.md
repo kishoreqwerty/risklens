@@ -4,10 +4,11 @@ Updated 2026-11-28.
 
 ## Current phase
 
-Checkpoint: Phases 1 and 2 are complete and verified locally. Phase 3 has not started.
+Phases 1–3 are implemented and verified locally. Phase 3 (Kafka outbox publishing, review cases, Redis behavioral features) is awaiting review; Phase 4 has not started.
 
 - **Phase 1 (complete):** transaction API, rules, PostgreSQL persistence, idempotency (including concurrent retries), audit records and transactional outbox.
-- **Phase 2 (complete):** synthetic-dataset training and evaluation, versioned model bundles, and optional API scoring with a rule-only fallback. **Isolation Forest stays in shadow mode**; its redesign is a separate, separately evaluated follow-up.
+- **Phase 2 (complete):** synthetic-dataset training and evaluation, versioned model bundles, and optional API scoring with a rule-only fallback. Isolation Forest stays in shadow mode.
+- **Phase 3 (implemented, verified):** publisher, case consumer, Redis feature worker, a feature-source switch, and Redis shadow mode. **PostgreSQL remains the serving feature source.** The Redis source is not enabled; see the measured fallback rate below.
 - Everything runs as a local Docker Compose development system. Nothing is deployed. All data and transactions are synthetic, and no result here is a real-world fraud-accuracy claim.
 
 ## Phase 1 local validation (Docker Desktop, PostgreSQL 16)
@@ -99,20 +100,111 @@ No threshold was tuned on the test set.
 
 **Concurrency limitation.** Documented in docs/ARCHITECTURE.md (event-time versus commit-visible history) and carried into docs/phases/03-streaming.md as consistency requirements. There is no per-account serialization and no strict velocity enforcement. Velocity features can undercount under concurrent or late-arriving same-account traffic.
 
-## Verification completed (2026-11-28, Apple M5 Pro host, Docker Desktop aarch64 VM with 15 CPUs / 8 GB)
+## Phase 3 results (2026-11-28)
 
-Checkpoint run, after the credential rotation:
+**Checkpoint evidence summary**
+- Tests: 101 passed, 0 failed, 0 skipped (1 test-client deprecation warning), including 16 tests against real PostgreSQL, Kafka and Redis. Ruff: all checks passed.
+- Recovery and deduplication:
+  - Duplicate publications after a publisher crash between acknowledgement and marking produced exactly one case each (test).
+  - A case-consumer crash before the offset commit produced one case each (test).
+  - Live SIGKILLs of the publisher, case consumer and feature worker, plus a real Redis restart: 0 lost events, 0 duplicate cases, 0 consume-time feature mismatches.
+- Serving: **PostgreSQL remains the serving feature source.** The Redis feature source is implemented and tested but **disabled** (`FEATURE_SOURCE=postgres`). Redis shadow mode is off in the final configuration.
+- Replays: the full 40-account replay was **stopped early** (2,803 of 4,998 rows) and ran before the watermark fix. A smaller 10-account replay (1,253 rows) ran after it. See "Runs at a glance".
+- All performance and latency numbers come from an **overloaded shared Docker VM** and are indicative only.
+- **GitHub CI has not run** with the new Kafka and Redis services; only the Kafka service configuration was checked locally.
+- The PostgreSQL backend termination (signal 13) during verification is **unresolved**. Data integrity afterwards was verified by checksums.
+
+
+Environment: Apple M5 Pro host, Docker Desktop VM with 15 CPUs and 8 GB, Kafka 4.1.1 (single KRaft node), Redis 8.2.3, PostgreSQL 16. The VM was shared with unrelated Compose projects; one container (`payments-control-plane`) used about 885% CPU and 3.9 GiB. Host load reached about 33. Timing figures below were measured under that contention.
+
+**Migration 003** applied to the development database. The 20,206 pre-existing transactions, outbox events and audit records were checksum-identical before and after, and again after all Phase 3 traffic and a PostgreSQL crash recovery (below).
+
+**Tests:** 101 passed, 0 failed, 0 skipped, 1 warning (Starlette/HTTPX test-client deprecation). Run in the API container with real PostgreSQL, Kafka and Redis (README command), and earlier twice more at 100 passed. The new suites are test_streaming 16 (real infrastructure) and test_streaming_unit 11. The real-infrastructure tests cover:
+- broker-acknowledged publishing of v1 and v2 events with account keys;
+- publisher crash after acknowledgement and before the mark: events republished, duplicates in Kafka, exactly one case each;
+- three concurrent publishers: 60 events, each exactly once;
+- case-consumer crash after the database commit and before the offset commit: one case each after redelivery;
+- case provenance and the decision/simulated-action/disposition separation, with forged-merchant and tampered-decision events dead-lettered;
+- reconciliation;
+- Redis vs PostgreSQL parity with same-second and late events, and the current and same-second transactions excluded;
+- explicit fallbacks: not initialized, watermark missing, pipeline behind, outside retention, Redis unreachable;
+- Redis data loss and rebuild, including while publishing and consumption continue;
+- idle partitions and a delayed worker;
+- the regression test for idle partitions under traffic;
+- atomic concurrent deduplication, the late-event retention policy and merchant-scoped keys;
+- concurrent same-account transactions (no overcount; exactly one case each).
+
+**Defects found and fixed during verification:**
+1. `ensure_topic` rejected a just-created topic because its metadata lags briefly; it now waits, bounded.
+2. Idle-partition watermarks advanced only on empty polls, so under steady traffic they stopped reporting and every Redis request fell back with `FEATURE_WATERMARK_MISSING` (868 of 2,803 in the first live replay). The check now runs at least once per second. Afterwards there were 0 such fallbacks, and a regression test was added.
+3. Test-side race: a non-atomic key wipe raced the rebuild. Simulations now use an atomic FLUSHDB, and the docs state that rebuild detection assumes all-or-nothing data loss.
+
+**Runs at a glance.** No Phase 3 commit exists yet. All runs used the Phase 3 working tree on top of commit `00e6b29`, before and after the idle-partition watermark fix (defect 2). Nothing else changed between them except tests and documentation.
+
+| Run | Code | Sample | API settings | Outcome |
+|---|---|---|---|---|
+| Backlog catch-up | before fix 2 | all 20,206 existing outbox events | unchanged (no traffic) | complete; 364/364 cases; 0 duplicate publications |
+| `replay-shadow-20261128T181547-878eba` | before fix 2 | 40 accounts selected (4,998 rows); **stopped early at 2,803 rows** because the host was overloaded; four service failures injected | model on, Redis shadow | 63/63 cases; 0 duplicates; parity 0 mismatches; 868 watermark-missing fallbacks exposed defect 2 |
+| `replay-shadow-fix-20261128T190107-06250b` | after fix 2 | 10 accounts, 3-day window: 1,253 rows (1,175 history, 78 window); ran to completion; no failures injected | model on, Redis shadow | 5/5 cases; 0 watermark-missing; 1,136 pipeline-behind; parity 0 mismatches |
+
+The full 4,998-row replay was **not** completed after the fix. The fixed-code evidence comes from the smaller run and from the regression test.
+
+**Backlog catch-up (development database).** The first publisher start published all 20,206 historical outbox events (60 v1, 20,146 v2) in about 12 s:
+- 0 pending, 0 errors, 0 republished rows.
+- The topic held 20,206 messages with 20,206 distinct event IDs.
+- The feature worker rebuilt Redis from PostgreSQL (20,206 rows, about 2.5 s).
+- Both consumer groups reached lag 0 after about 135 s (about 150 messages/s with a synchronous commit per message).
+- Cases: 364 expected = 364 actual; 0 missing, 0 duplicate, 0 merchant or decision mismatch; 0 dead letters.
+- Consume-time feature parity: 1,854 compared, 0 mismatches. Another 8,176 were correctly `unusable`, outside retention because the rebuild loaded each replay account's newer rows.
+
+**Live replay with real failures** (run `replay-shadow-20261128T181547-878eba`; model on, Redis shadow, synthetic dataset rows; stopped at 2,803 of 4,998 rows because the host was overloaded). During the run:
+- the publisher was SIGKILLed and restarted;
+- the case consumer was SIGKILLed and restarted;
+- the Redis container was restarted, losing its data; the worker rebuilt 20,299 rows from PostgreSQL;
+- the feature worker was SIGKILLed and restarted.
+
+Afterwards:
+- 2,803/2,803 events were published, with 0 pending and 0 event IDs published more than once. 111 rows needed a second attempt after deliveries failed while Kafka was unhealthy. The publisher kill evidently fell between batches, so the ack-then-crash duplicate path is proven by the integration test, not by this run.
+- Cases: 63 expected = 63 actual, 0 duplicates, 0 missing. The consumer's record held exactly 2,803 entries; lag 0; 0 dead letters.
+- All 2,803 decisions were scored from PostgreSQL; shadow failures never affected a decision.
+- Feature parity: consume-time 2,803 compared with 0 mismatches. Request-time shadow results that were fresh: 732, all with 0 mismatch. The rest were stale:
+
+  | Request-time shadow reason | Count |
+  |---|---|
+  | `FEATURE_PIPELINE_BEHIND` | 1,095 |
+  | `FEATURE_WATERMARK_MISSING` (defect 2) | 868 |
+  | `FEATURE_STORE_NOT_INITIALIZED` (Redis restart) | 76 |
+  | `FEATURE_STORE_UNAVAILABLE` | 31 |
+  | Shadow error | 1 |
+
+**Replay with the watermark fix** (run `replay-shadow-fix-20261128T190107-06250b`; 10 accounts, 1,253 rows: 1,175 history and 78 window):
+- 0 HTTP errors; all 1,253 scored from PostgreSQL; feature parity against offline computation 0 mismatches.
+- 1,253 published, 0 pending, 0 duplicate publications; 5/5 cases; lag 0.
+- Shadow: 117 fresh with 0 mismatches, 1,136 `FEATURE_PIPELINE_BEHIND`, 0 `FEATURE_WATERMARK_MISSING`.
+
+Pipeline latency (commit → event):
+
+| Step | p50 | p95 | p99 | max |
+|---|---|---|---|---|
+| Published | 177 ms | 485 ms | 1.05 s | 2.1 s |
+| Features applied | 379 ms | 2.06 s | 3.82 s | 5.4 s |
+| Case created (n = 5) | 251 ms | — | — | 327 ms |
+
+The replay sent the same account's next transaction a median of 450 ms after the previous one, and 10% within 65 ms. So the Redis source correctly refused most of them. **Conclusion: Redis features match PostgreSQL whenever they are complete, but at this pipeline latency the Redis source would fall back for most back-to-back same-account traffic. Keep FEATURE_SOURCE=postgres.**
+
+**Replay HTTP latency** (client-side, concurrency 1): window p50 19.5 ms, p95 31.6 ms, p99 38.5 ms (n = 78). History phase p50 71 ms, p99 1.1 s, max 3.7 s (n = 1,175), during heavy host contention. These are not comparable with the Phase 2 measurements, which were taken on a quiet machine.
+
+**Infrastructure event:** at 18:46:14 UTC one PostgreSQL backend was terminated by signal 13 (broken pipe), and PostgreSQL performed automatic crash recovery (about 32 s). The cause was not determined from inside the containers; the host was saturated by unrelated workloads at the time. Pre-existing data was checksum-identical afterwards. Results from the test run that overlapped the crash were discarded and rerun.
+
+**CI:** the workflow now starts PostgreSQL, Redis and Kafka service containers and sets TEST_KAFKA_BOOTSTRAP_SERVERS and TEST_REDIS_URL. Its Kafka configuration was checked locally with a throwaway broker (healthy after about 6 s; ensure_topic and a produce/consume round trip succeeded). The workflow itself has not run on GitHub yet.
+
+## Verification completed
+
+Phase 3 checkpoint run (2026-11-28, after the final rebuild):
 - `docker compose exec api ruff check .`: all checks passed.
-- PostgreSQL suite (README command): **74 passed, 0 skipped**, 1 warning. The warning is `StarletteDeprecationWarning: Using httpx with starlette.testclient is deprecated`, from the test client, not application code. Per file: test_api 11, test_api_models 10, test_validation 9, test_rules 5, test_scoring 11, test_model_policy 12, test_features 5, test_ml_pipeline 11.
-- The same suite in a clean container from the built image (no `.env` or `.env.replay`; only TEST_DATABASE_URL, as in CI): 74 passed, 1 warning (same). The image contains no `.env` files or credentials.
-- Rule-demo simulator: 10 allow / 10 review / 10 block. The API is in rule-only mode.
-- Earlier in this phase, the suite also passed (74) with the service in model mode.
-- The 60 version-1 legacy records have an identical decision digest after all later traffic. `/app/.pytest_cache` and `/app/.ruff_cache` are absent after the checks.
-- Earlier Phase 2 evidence still applies: migration 002 preserved records; retraining produced byte-identical artifacts; training/serving parity on 3,088 rows was 0.0; the idempotency race fix is covered by deterministic and repeated concurrency tests.
-
-**Controlled replay summary:** 4,998 synthetic dataset rows through the API per run: 4,110 history-context rows and 888 evaluation rows, each with complete 30-day history. Four interleaved runs, 0 errors. Model runs: 888/888 evaluation rows scored, exact feature parity, 1 model escalation. Details are above and in docs/MODEL_REPORT.md.
-
-**Credential rotation:** the two local demo-merchant API keys were rotated after they appeared in development tool output. Merchant IDs, stored records, other settings and the replay merchant are unchanged. After recreating the API, new keys return 200 and old keys return 401. No credential is recorded in this repository.
+- Full suite with real PostgreSQL, Kafka and Redis: **101 passed, 0 failed, 0 skipped**, 1 warning (StarletteDeprecationWarning from the test client).
+- API restored to rule-only scoring with `FEATURE_SOURCE=postgres` and no shadow (startup log: `No model bundle configured; decisions are rule-only`). Rule-demo simulator: 10 allow / 10 review / 10 block. With the streaming services running: 0 pending outbox events, and 452 cases = 452 qualifying transactions in the development database.
+- Phase 1–2 evidence still applies: idempotency race tests, migration-002 preservation, byte-identical retraining, training/serving parity.
 
 ## Reproduction commands
 
@@ -135,19 +227,39 @@ docker compose --profile ml run --rm --no-deps trainer python -m scripts.replay_
 docker compose up -d --wait api   # back to rule-only (no MODEL_BUNDLE_PATH in the shell or .env)
 ```
 
+```sh
+# Phase 3 (streaming)
+docker compose run --rm api python -m app.database                     # migration 003
+docker compose --profile streaming up -d --wait kafka redis
+docker compose exec -e TEST_KAFKA_BOOTSTRAP_SERVERS=kafka:9092 -e TEST_REDIS_URL=redis://redis:6379/15 api python -c "import os, subprocess; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); subprocess.run(['pytest','-q','-rs'],env=env,check=True)"
+docker compose --profile streaming up -d publisher case-consumer feature-worker
+MODEL_BUNDLE_PATH=artifacts/models/fraud-txn-features-v1-61b6f9ff0483 FEATURE_SHADOW_SOURCE=redis docker compose up -d --wait api
+docker compose --profile ml run --rm --no-deps trainer python -m scripts.replay_dataset --label shadow --accounts 10 --days 3
+docker compose --profile ml run --rm --no-deps trainer python -m scripts.streaming_report --run-id <run_id printed by the replay>
+docker compose up -d --wait api   # back to rule-only, PostgreSQL features, no shadow
+```
+
+Expected outcomes:
+- Tests: 101 passed, 0 skipped.
+- Report: `outbox.pending` 0; `cases.expected` = `cases.actual`, with `missing`, `duplicate_cases`, `merchant_mismatch` and `decision_mismatch` all 0; `kafka_topic.event_ids_published_more_than_once` 0 unless a publisher died between acknowledgement and marking; consumer lag 0 once idle; consume-time `consume_mismatch` 0.
+- Expect many `FEATURE_PIPELINE_BEHIND` shadow results for back-to-back replay traffic.
+
 Each replay writes `artifacts/replays/<run_id>/summary.json`. Repeat runs give identical decisions and features. Latency varies between runs.
 
 ## Pending work and limitations
 
-1. **Same-account concurrency.** Features use commit-visible history (rows committed when scoring starts), not complete event-time history. Concurrent or late-arriving transactions for one account are not visible to each other, so velocity features can undercount. There is no per-account serialization and no strict velocity enforcement. Phase 3 must meet the consistency requirements in docs/phases/03-streaming.md.
-2. **Anomaly model.** The Isolation Forest score follows seasonal volume (it flagged 14% of December test rows). It runs in shadow mode only. Keep MODEL_ANOMALY_POLICY_ENABLED=false until a redesigned signal is evaluated on validation data and then once on a fresh held-out window.
-3. **Latency.** Measured only at concurrency 1 on one development machine; scoring added roughly 4–10 ms at p50. One model replay run had uninvestigated outliers of about 1 s and 2.15 s. Not measured: load, concurrency, or production-like infrastructure.
-4. **Data and model scope.** Synthetic single-generator data; assumed USD/UTC and 30-day label maturity; temporal rather than account-disjoint split; uncalibrated probabilities; one validation/test window. The bootstrap intervals reflect only their resampling assumptions. Rule-demo simulator traffic is never scored (unseen category, rule-only fallback); use the dataset replay instead.
-5. Isolation Forest is stored with joblib/pickle. Load only trusted local bundles; checksums are enforced before loading.
-6. The test client emits the HTTPX deprecation warning noted above.
+1. **Same-account concurrency.** There is no per-account serialization. Concurrent or late-arriving same-account transactions are not visible to each other, so velocity features can undercount, never overcount. No strict velocity enforcement is claimed. Kafka partitioning orders produce operations, not event time.
+2. **Redis feature source not enabled.** Parity is exact when features are complete, but at the measured pipeline latency (commit → applied p50 0.38 s, p95 2.1 s on a contended host) most back-to-back same-account requests would fall back. Improving this would need a faster publish trigger (for example LISTEN/NOTIFY), batched offset commits, or per-account ordering. Each would need to be measured before switching.
+3. **Throughput.** Consumers commit offsets synchronously per message (about 150 messages/s observed). Correct, but slow for large backlogs.
+4. **Rebuild assumptions.** Redis rebuild detection assumes all-or-nothing data loss (restart without persistence). Partial manual key deletion is not detected; use the rebuild command. Rebuild reads every transaction, which is fine at the current size (about 20,000 rows in about 3 s) and unmeasured beyond that.
+5. **Kafka durability.** Single broker, no replication. Its data does not survive `docker compose down`. Recovery uses reconciliation and the rebuild, documented in docs/OPERATIONS.md.
+6. **Anomaly model.** Isolation Forest stays in shadow mode until a redesigned signal is evaluated (Phase 2 finding).
+7. **Latency.** The Phase 2 replay outliers (about 1 s and 2.15 s) and the Phase 3 history-phase tail (up to 3.7 s) were measured on a shared, overloaded VM and not investigated further. Not measured: performance on dedicated resources, under concurrency, or under load.
+8. **PostgreSQL backend termination** (signal 13) under host saturation: the cause was not determined.
+9. Data and model scope as before: synthetic single-generator data, assumed USD/UTC, uncalibrated probabilities.
 
-No Kafka publisher, Redis feature worker, LangGraph agent, RAG index, React dashboard, telemetry stack or AWS deployment exists yet. Outbox records remain pending until Phase 3.
+No LangGraph agent, RAG index, React dashboard, telemetry stack or AWS deployment exists yet.
 
 ## Next action
 
-Commit and push this checkpoint (the repository has no remote configured yet). Then choose between the anomaly redesign and Phase 3.
+Review Phase 3: ARCHITECTURE.md (Asynchronous processing, Consistency choices), the fallback reasons in API.md, and the measured Redis-source fallback rate. Streaming services can stay running or be stopped with `docker compose --profile streaming stop publisher case-consumer feature-worker kafka redis`. Phase 4 has not started.

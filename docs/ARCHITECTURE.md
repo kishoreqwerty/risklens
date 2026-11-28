@@ -26,13 +26,61 @@ At request time the API can only use **commit-visible history**: rows that match
 
 Consequently the API does **not** enforce strict velocity limits. `prior_count_*` and `prior_amount_24h_log` can undercount under concurrency or late arrival, never overcount: rows from other merchants, later events and same-second events are excluded. Velocity-based statements must be phrased as "based on transactions committed before scoring". Sequential in-order replay (scripts/replay_dataset.py) is the condition under which commit-visible equals event-time history; the parity checks were run under that condition. The per-request history query cost was measured only at concurrency 1 (docs/MODEL_REPORT.md).
 
-Redis aggregates in Phase 3 must keep the same contract, report their own feature_as_of and freshness, and meet the consistency requirements in docs/phases/03-streaming.md.
+The Phase 3 Redis source keeps the same contract and reports its applied watermark as feature_as_of (see Asynchronous processing).
 
-## Asynchronous processing
+## Asynchronous processing (Phase 3, implemented)
 
-The future outbox publisher reads committed records, publishes `transaction.decided` to Kafka, then marks them published after broker acknowledgement. Delivery is at least once. Consumers must deduplicate by event_id because a crash between publish and acknowledgement persistence can cause redelivery.
+All of this runs under the Compose profile `streaming`. The API does not depend on it: with the default `FEATURE_SOURCE=postgres`, decisions are identical whether or not Kafka, Redis and the workers are running.
 
-A feature worker maintains per-merchant, per-account behavioral aggregates in Redis. A review router creates a case for review/block decisions. The investigation worker uses LangGraph and OpenAI, persists validated evidence-backed summaries, and reports incomplete or failed runs explicitly.
+### Outbox publisher (`streaming/publisher.py`)
+
+- Takes batches of unpublished outbox rows (schema versions 1 and 2) with `FOR UPDATE SKIP LOCKED`, so concurrent publishers take disjoint batches.
+- Produces with an idempotent producer (`acks=all`).
+- Marks rows published, with `published_at = clock_timestamp()` and the Kafka partition and offset, only after each delivery report confirms success. The commit then releases the row locks.
+- The message key is `[merchant_id, account_id]`, so one account's events go to one partition in **produce order**. That is neither event-time order nor, across concurrent publishers, commit order.
+- **Delivery is at least once.** A publisher that dies after Kafka acknowledged but before its mark commits leaves the rows unpublished; they are published again, and Kafka then holds duplicates. Failed deliveries stay unpublished and are retried with backoff (`publish_attempts` and `last_publish_error` record them).
+
+### Review-case consumer (`streaming/cases.py`)
+
+- In one PostgreSQL transaction, it claims `(consumer, event_id)` in `consumer_processed_events`; a conflict means a duplicate and nothing else happens.
+- In the same transaction, it loads the stored transaction and requires the same merchant, account and decision as the event; otherwise the event is dead-lettered. For review or block, it then inserts the case from the **stored** decision.
+- The Kafka offset is committed only after that transaction commits.
+- `UNIQUE (merchant_id, transaction_id)` and a composite foreign key to `transactions (merchant_id, id)` make duplicate cases and cross-tenant cases impossible at the database level.
+- Cases keep three concepts separate: `decision` (engine output, copied), `simulated_action` (`none` or `simulated_block`; there are no real payment actions) and `analyst_disposition` (NULL until Phase 5). Reason codes, rule version and digest, and `model_assessment` are retained.
+- `python -m streaming.cases --reconcile` creates any missing cases directly from PostgreSQL, for example after Kafka data loss. It is idempotent.
+
+### Redis feature worker (`streaming/features.py`, `app/feature_store.py`)
+
+- Redis stores each account's **raw prior events** (`{prefix}:{merchant|account}:events/values/meta`), not counters. Features are computed with the same `compute_features` used for PostgreSQL history. That shares the definitions: whole seconds, `[t − w, t)` windows, same-second exclusion and 30-day history.
+- Applying an event is one Lua script: deduplicate by `transaction_id`, insert, update counters, and trim retention.
+- **Late events:** an event older than the account's newest event is applied (`late_applied`) if it is within `30 days + FEATURE_LATE_MARGIN_SECONDS` (default 7 days) of that newest event. Older events are dropped (`late_dropped`). A request whose 30-day window starts before the trim point is `OUTSIDE_FEATURE_RETENTION`, never zero activity. Late events never change already-stored decisions.
+- **Applied watermark:** the topic uses broker `LogAppendTime`.
+  - After applying a message, `W[p]` is set to its append time.
+  - When a partition is fully consumed, `W[p]` is set to the time observed just before the high watermark was fetched.
+  - The caught-up check runs on idle polls and at least once per second under traffic. Without that, idle partitions stopped reporting under load (found in the live replay, fixed and covered by a regression test).
+- **Rebuild:** if the `initialized` marker is missing (first start, or Redis restarted without persistence), the worker reloads every committed transaction from PostgreSQL through the same idempotent script, then writes the marker. This assumes Redis loses data **all at once**: deleting some keys by hand while the marker survives would not be detected (run `python -m streaming.features --rebuild` after any manual change).
+- Redis runs with `noeviction`, so a full Redis rejects writes instead of silently dropping history.
+- The worker also records, in `feature_comparisons`, the difference between Redis-computed features and the PostgreSQL features the decision used: at consume time (before applying) and from the API's request-time shadow result.
+
+### Feature source switch and freshness
+
+`FEATURE_SOURCE=postgres` (default) or `redis`; `FEATURE_SHADOW_SOURCE=` (default) or `redis`. Shadow results are stored in the event (`shadow_features`) and never affect the decision. Shadow failures are caught inside a savepoint. With Redis as the source, scoring falls back to the rule-only decision (`stale_features`) when:
+
+| Condition | fallback_reason |
+|---|---|
+| Redis unreachable or timed out | `FEATURE_STORE_UNAVAILABLE` |
+| No initialized marker (data lost, rebuild pending) | `FEATURE_STORE_NOT_INITIALIZED` |
+| Some partition has no watermark | `FEATURE_WATERMARK_MISSING` |
+| Event more than MODEL_FEATURE_MAX_LAG_SECONDS after min(W) | `FEATURE_SNAPSHOT_BEHIND_EVENT` |
+| The account has a committed transaction in the window whose event is unpublished or was published at or after min(W) − grace (checked in PostgreSQL) | `FEATURE_PIPELINE_BEHIND` |
+
+Retention, history-limit and malformed-row problems give `invalid_features` (`OUTSIDE_FEATURE_RETENTION`, `HISTORY_LIMIT_EXCEEDED`, `HISTORY_ROW_INVALID`). When none applies, Redis history contains every committed earlier-occurring event of the account, the same commit-visible set the PostgreSQL source reads. The rule relies on one clock for PostgreSQL, the Kafka broker and the worker (true in one Docker VM); the grace (default 1 s) absorbs small skew.
+
+**Measured status:** the Redis source is implemented and tested but not enabled. In a back-to-back replay, commit → features applied was p50 0.38 s and p95 2.1 s, so most requests for recently active accounts fell back with `FEATURE_PIPELINE_BEHIND`. PostgreSQL stays the serving source (docs/STATUS.md).
+
+### Not implemented
+
+The investigation worker (LangGraph, OpenAI) is Phase 4.
 
 ## Analyst experience
 
@@ -40,7 +88,9 @@ React communicates with FastAPI for case lists, evidence, dispositions, and case
 
 ## Consistency choices
 
-Initial Redis features describe previously processed events and may lag. Store feature timestamps, versions, and freshness with each model decision. Treat stale/missing features through a documented review/fallback policy. Exclude the current transaction from historical aggregates during training and serving. Strengthen same-account ordering and concurrency guarantees before claiming velocity-based prevention.
+Feature timestamps, the feature source, versions and fallback reasons are stored with each model decision. Stale or missing features fall back to the rule-only decision. The current transaction and same-second transactions are excluded from history in training and in both serving sources.
+
+There is **no per-account serialization**. Concurrent same-account requests do not see each other; late-arriving events are not seen by decisions made before they arrived; Kafka partitioning by account orders produce operations, not event time. Velocity features can therefore undercount, never overcount, and RiskLens makes no strict velocity-enforcement claim. `test_concurrent_same_account_transactions` documents this behavior.
 
 ## Deployment
 
