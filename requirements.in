@@ -1,0 +1,8 @@
+fastapi==0.165.0
+uvicorn==0.54.0
+psycopg[binary]==3.3.9
+pydantic-settings==2.16.3
+# Model serving (Phase 2). CPU-only XGBoost build; scikit-learn loads the Isolation Forest.
+numpy==2.5.5
+scikit-learn==1.9.1
+xgboost-cpu==3.4.1

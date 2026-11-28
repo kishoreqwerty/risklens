@@ -1,0 +1,55 @@
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: risklens
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/setup_local.py first}
+      POSTGRES_DB: risklens
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U risklens -d risklens"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    env_file:
+      - .env
+      # Optional development-only merchants (scripts/setup_replay.py). Never committed.
+      - path: .env.replay
+        required: false
+    environment:
+      # Empty means rule-only decisions. Set in the shell or .env, e.g.
+      # MODEL_BUNDLE_PATH=artifacts/models/<model_version>
+      MODEL_BUNDLE_PATH: ${MODEL_BUNDLE_PATH:-}
+    volumes:
+      # Trained bundles are mounted read-only, never baked into the image.
+      - ./artifacts:/app/artifacts:ro
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  trainer:
+    # Offline training/evaluation and dataset replay. Same development image; no published ports.
+    # Training: docker compose run --rm --no-deps trainer python -m ml.train
+    # Replay (uses the API and database): see README "Dataset replay".
+    build: .
+    profiles: [ml]
+    # Database URL and replay merchant key for scripts/replay_dataset.py.
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.replay
+        required: false
+    volumes:
+      - ./data:/app/data:ro
+      - ./artifacts:/app/artifacts
+volumes:
+  postgres_data:

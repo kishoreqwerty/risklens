@@ -1,0 +1,7 @@
+{
+  "version": "demo-rules-v1",
+  "currencies": {
+    "USD": {"review_amount_minor": 100000, "block_amount_minor": 500000}
+  },
+  "review_categories": ["demo_high_risk"]
+}

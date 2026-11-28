@@ -1,0 +1,16 @@
+{
+  "dataset_id": "sparkov-kartik2112-v1",
+  "title": "Credit Card Transactions Fraud Detection Dataset (simulated with Sparkov)",
+  "source": "https://www.kaggle.com/datasets/kartik2112/fraud-detection",
+  "kaggle_ref": "kartik2112/fraud-detection",
+  "kaggle_version": 1,
+  "license": "CC0: Public Domain (as stated on the Kaggle dataset page)",
+  "generator": "https://github.com/namebrandon/Sparkov_Data_Generation",
+  "files": {
+    "fraudTrain.csv": "fd7139200dbfcbed0b6742bbe05a4f1abce532c4fef20918228a651647a3e75d",
+    "fraudTest.csv": "12d553ab19440c752d2531ee1af44bb64f12cc3d3839f1649f19e81c230545f0"
+  },
+  "timestamp_column": "trans_date_trans_time",
+  "timestamp_assumption": "Naive timestamps are interpreted as UTC for ordering and durations only.",
+  "currency_assumption": "USD (US locations; the dataset does not state a currency)."
+}

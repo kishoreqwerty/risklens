@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+__pycache__
+.pytest_cache
+.ruff_cache
+local-only
+.claude
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+prompts-local
+# Raw datasets and trained artifacts are mounted at run time, not baked into the image.
+data
+artifacts
