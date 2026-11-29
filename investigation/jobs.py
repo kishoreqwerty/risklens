@@ -7,11 +7,21 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from investigation.prompts import PROMPT_VERSION
-from investigation.versions import AGENT_VERSION
+from investigation.versions import AGENT_VERSION, execution_versions
 
 TERMINAL = ("completed", "incomplete", "failed")
+# Jobs created before migration 007 have no stored requested_versions; for investigations the
+# idempotency key "investigation:<case>:<agent>:<prompt>" still says which versions were requested.
+LEGACY_REQUESTED = ("CASE WHEN kind = 'investigation' THEN jsonb_build_object('agent_version', "
+                    "split_part(dedup_key, ':', 3), 'prompt_version', split_part(dedup_key, ':', 4)) END")
 VIEW_COLUMNS = ("id, merchant_id, case_id, transaction_id, kind, status, status_reason, question, attempts, versions, "
-                "result, usage, actions, created_at, started_at, finished_at")
+                "result, usage, actions, created_at, started_at, finished_at, "
+                f"coalesce(requested_versions, {LEGACY_REQUESTED}) AS requested_versions, "
+                "requested_versions IS NOT NULL AS requested_versions_recorded")
+# A worker may run a job only if the versions it was requested for match the worker's own.
+COMPATIBLE = ("(CASE WHEN requested_versions IS NOT NULL THEN requested_versions = %(versions)s "
+              "WHEN kind = 'investigation' THEN split_part(dedup_key, ':', 3) = %(agent)s "
+              "AND split_part(dedup_key, ':', 4) = %(prompt)s ELSE TRUE END)")
 
 
 class Conflict(Exception):
@@ -40,10 +50,10 @@ def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: s
     with connection.transaction():
         row = connection.execute(
             f"INSERT INTO investigation_jobs (id, merchant_id, case_id, transaction_id, kind, dedup_key, request_hash, "
-            f"question) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (merchant_id, dedup_key) DO NOTHING "
-            f"RETURNING {VIEW_COLUMNS}",
+            f"question, requested_versions) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            f"ON CONFLICT (merchant_id, dedup_key) DO NOTHING RETURNING {VIEW_COLUMNS}",
             (str(uuid4()), merchant_id, str(case["id"]), str(case["transaction_id"]), kind, dedup_key, request_hash,
-             Jsonb(question) if question else None)).fetchone()
+             Jsonb(question) if question else None, Jsonb(execution_versions()))).fetchone()
         if row is not None:
             audit(connection, merchant_id, case["transaction_id"], f"{kind}.requested",
                   {"job_id": str(row["id"]), "case_id": str(case["id"]), "kind": kind, "question": question})
@@ -68,14 +78,37 @@ def get_job(connection, merchant_id: str, case_id, job_id, kind: str) -> dict | 
         (str(job_id), merchant_id, str(case_id), kind)).fetchone()
 
 
-def claim(connection, worker_id: str, lease_seconds: int) -> dict | None:
-    """Claim the oldest queued job, or a running job whose lease expired (worker died)."""
+def list_jobs(connection, merchant_id: str, case_id, kind: str, limit: int = 20) -> list[dict]:
     return connection.execute(
-        "UPDATE investigation_jobs SET status='running', attempts=attempts+1, lease_owner=%s, "
-        "lease_expires_at = now() + make_interval(secs => %s), started_at=coalesce(started_at, now()), "
-        "updated_at=now() WHERE id = (SELECT id FROM investigation_jobs WHERE status='queued' OR "
-        "(status='running' AND lease_expires_at < now()) ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1) "
-        "RETURNING *", (worker_id, lease_seconds)).fetchone()
+        f"SELECT {VIEW_COLUMNS} FROM investigation_jobs WHERE merchant_id=%s AND case_id=%s AND kind=%s "
+        "ORDER BY created_at DESC, id DESC LIMIT %s", (merchant_id, str(case_id), kind, limit)).fetchall()
+
+
+def _compat_params(versions: dict) -> dict:
+    return {"versions": Jsonb(versions), "agent": versions["agent_version"], "prompt": versions["prompt_version"]}
+
+
+def claim(connection, worker_id: str, lease_seconds: int, versions: dict) -> dict | None:
+    """Claim the oldest compatible queued job, or a compatible running job whose lease expired.
+
+    Jobs requested for other versions are never claimed (attempts stay unchanged), so a stale
+    worker cannot run them and they are not retried; they wait for a compatible worker."""
+    return connection.execute(
+        "UPDATE investigation_jobs SET status='running', attempts=attempts+1, lease_owner=%(worker)s, "
+        "lease_expires_at = now() + make_interval(secs => %(lease)s), started_at=coalesce(started_at, now()), "
+        "updated_at=now() WHERE id = (SELECT id FROM investigation_jobs WHERE (status='queued' OR "
+        f"(status='running' AND lease_expires_at < now())) AND {COMPATIBLE} "
+        "ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *",
+        {"worker": worker_id, "lease": lease_seconds, **_compat_params(versions)}).fetchone()
+
+
+def incompatible_waiting(connection, versions: dict, limit: int = 20) -> list[dict]:
+    """Waiting jobs this worker must not run because they were requested for other versions."""
+    return connection.execute(
+        f"SELECT id, kind, coalesce(requested_versions, {LEGACY_REQUESTED}) AS requested_versions "
+        "FROM investigation_jobs WHERE (status='queued' OR (status='running' AND lease_expires_at < now())) "
+        f"AND NOT {COMPATIBLE} ORDER BY created_at, id LIMIT %(limit)s",
+        {**_compat_params(versions), "limit": limit}).fetchall()
 
 
 def heartbeat(connection, job_id, worker_id: str, lease_seconds: int) -> bool:
@@ -91,16 +124,18 @@ def set_versions(connection, job_id, worker_id: str, versions: dict) -> bool:
         "AND status='running' RETURNING id", (Jsonb(versions), str(job_id), worker_id)).fetchone() is not None
 
 
-def finish(connection, job: dict, worker_id: str, status: str, reason: str, result, usage, actions) -> bool:
+def finish(connection, job: dict, worker_id: str, status: str, reason: str, result, usage, actions,
+           evidence_snapshot: dict | None = None) -> bool:
     """Fenced: only the current lease owner can finish the job. Returns False if the lease was lost."""
     assert status in TERMINAL
     with connection.transaction():
         row = connection.execute(
             "UPDATE investigation_jobs SET status=%s, status_reason=%s, result=%s, usage=%s, actions=%s, "
-            "finished_at=now(), updated_at=now(), lease_owner=NULL, lease_expires_at=NULL "
+            "evidence_snapshot=%s, finished_at=now(), updated_at=now(), lease_owner=NULL, lease_expires_at=NULL "
             "WHERE id=%s AND lease_owner=%s AND status='running' RETURNING id",
             (status, reason, Jsonb(result) if result is not None else None, Jsonb(usage or {}),
-             Jsonb(actions or []), str(job["id"]), worker_id)).fetchone()
+             Jsonb(actions or []), Jsonb(evidence_snapshot) if evidence_snapshot is not None else None,
+             str(job["id"]), worker_id)).fetchone()
         if row is None:
             return False
         audit(connection, job["merchant_id"], job["transaction_id"], f"{job['kind']}.finished",

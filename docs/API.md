@@ -70,9 +70,21 @@ Merchant-scoped recent decisions. limit is 1–100. Offset pagination is adequat
 
 All endpoints use the same `X-API-Key` merchant authentication. The merchant always comes from the key; cases, jobs and evidence of other merchants return 404. Investigations are asynchronous. Starting one only records a job, which a separate worker runs. They never change payment decisions, case status or analyst dispositions, and they perform no financial actions.
 
-### GET /v1/cases?status=open&limit=20&offset=0 and GET /v1/cases/{case_id}
+### GET /v1/cases and GET /v1/cases/{case_id}
 
 Merchant-scoped review cases (Phase 3) with: `decision`, `simulated_action`, `reason_codes`, rule and model provenance, `case_status` and `analyst_disposition`.
+
+Phase 5 added fields (additive): `external_id`, `version`, `disposition_by`, `disposition_at`, `closed_at`, `merchant_category`, `occurred_at`, `amount_minor`, `amount_major`, `currency` (and `amount_major_note` when a currency's precision is not configured), `allowed_actions` and `latest_investigation` (`job_id`, `status`, `status_reason`, `provider`, or null).
+
+Query parameters, all optional:
+- `status`: `open | in_review | escalated | closed`
+- `decision`: `review | block`
+- `disposition`: `confirmed_fraud | legitimate | inconclusive | unlabeled`
+- `investigation`: `none | queued | running | completed | incomplete | failed` (status of the latest investigation)
+- `sort`: `created_desc` (default) `| created_asc | amount_desc | amount_asc`
+- `limit` 1–100 (default 20), `offset` 0–10000
+
+The `X-Total-Count` response header holds the number of matching cases.
 
 ### POST /v1/cases/{case_id}/investigations
 
@@ -85,7 +97,8 @@ Merchant-scoped review cases (Phase 3) with: `decision`, `simulated_action`, `re
 |---|---|
 | `status` | `queued`, `running`, `completed`, `incomplete` or `failed` |
 | `status_reason` | `OK`, or an actionable reason (table below) |
-| `versions` | agent, prompt (version and SHA-256), tool schema (version and SHA-256), provider, model, live flag, retrieval index, corpus document versions, limits, library versions |
+| `versions` | what actually ran: agent, prompt (version and SHA-256), tool schema (version and SHA-256), provider, model, live flag, retrieval index, corpus document versions, limits, library versions. Empty until a worker claims the job |
+| `requested_versions` | what the API requested: `agent_version`, `prompt_version`, `tool_schema_version`. Recorded at creation since migration 007 (`requested_versions_recorded: true`). For older investigation jobs it is derived from the idempotency key, which names agent and prompt only (`requested_versions_recorded: false`); older question jobs have null |
 | `usage` | rounds, tool calls, provider calls, retries, repairs, input and output tokens (`tokens_are_estimates` is true for the fake provider), estimated cost when prices are configured, elapsed time, resumed |
 | `actions` | per step: tool, arguments, duration, returned evidence IDs, error code |
 | `result` | `{result, validation}`; on rejected or failed runs, `detail` and possibly `rejected_submission` |
@@ -135,6 +148,8 @@ History novelty is scoped to the retrieved window: the indicators are `category_
 | incomplete | `ROUND_LIMIT`, `TIME_LIMIT`, `OUTPUT_TOKEN_BUDGET`, `INPUT_TOKEN_BUDGET`, `MALFORMED_MODEL_OUTPUT`, `OUTPUT_TRUNCATED` (provider stopped at the per-call output limit), `INVALID_FINAL_OUTPUT`, `INVALID_EVIDENCE_REFERENCES`, `UNSUPPORTED_MONEY_AMOUNTS`, `UNRETRIEVED_GUIDANCE_CLAIM`, `UNSUPPORTED_NOVELTY_CLAIM` (first-time or first-ever wording beyond the retrieved window), `REQUIRED_EVIDENCE_MISSING`, `INSUFFICIENT_EVIDENCE`, `MODEL_REPORTED_INSUFFICIENT_EVIDENCE`, `NO_OUTCOME` |
 | failed | `PROVIDER_DISABLED`, `PROVIDER_<KIND>` (non-transient, for example `PROVIDER_AUTH`, `PROVIDER_BAD_REQUEST`), `PROVIDER_<KIND>_RETRIES_EXHAUSTED` (timeout, rate_limited, unavailable), `PROVIDER_ERROR`, `LIVE_TOKEN_BUDGET_EXHAUSTED`, `ATTEMPTS_EXHAUSTED` |
 
+**Version compatibility.** A worker claims a job only if the job's requested versions equal the worker's own agent, prompt and tool-schema versions (older jobs: the agent and prompt named in the idempotency key). A worker built from other code never claims it: `attempts` stays unchanged, nothing is retried, and the worker logs a warning naming both version sets. The job waits until a compatible worker runs. Recording the requested versions does not change idempotency: the key and request hash are as before, so an existing job (including one an outdated worker ran) is still returned for its key.
+
 ### POST /v1/cases/{case_id}/questions
 
 - Requires an `Idempotency-Key` header. A repeat with the same body returns 200 with the same job; a different body under the same key returns 409.
@@ -172,6 +187,58 @@ Currencies without a configured precision get no `amount_major` and a note; no p
 | `inspect_fraud_patterns` | Deterministic indicators computed by code (demonstration thresholds), each with basis evidence IDs and plausible legitimate explanations |
 | `retrieve_guidance` | Up to 5 chunks of the synthetic playbooks, with document/chunk IDs, versions, provenance and `untrusted_text` |
 
+## Analyst dashboard endpoints (Phase 5)
+
+Same `X-API-Key` merchant authentication; every query is scoped by the merchant derived from the key, and another merchant's case returns 404. **The key identifies a merchant, not an individual analyst: there are no analyst accounts or roles yet.**
+
+### GET /v1/whoami
+
+`{merchant_id, identity: "merchant API key", individual_identity: null, roles: null, note}`. The dashboard uses it to check a key at sign-in.
+
+### GET /v1/overview?from=&to=
+
+Counts from stored rows only: transactions by decision; cases by status, analyst disposition and simulated action; investigation jobs by status and by provider (`investigations.by_provider`: `fake`, `live_model`, or `no_provider` when no provider ran the job, each with counts by status). No derived rates, scores or health indicators are returned.
+
+**Time basis.** `from`/`to` (ISO timestamps, optional) filter every count on the transaction's decision time (`transactions.created_at`), including cases and investigation jobs: a job is counted by its transaction's decision time, not by when the job was requested or run. Without them the range is labelled "All time". `range.basis` states this in plain words. Investigation counts are per job; a case can have several, while the case-queue `investigation` filter uses each case's latest job.
+
+### GET /v1/transaction-summaries?decision=&limit=20&offset=0
+
+Recent decisions, newest first, with amount (minor units, derived major units, currency), account, category, `decision`, `simulated_action`, `reason_codes`, `rules_version`, `model_status` and `fraud_probability` (null when not scored, never 0), and `case_id`/`case_status`. `case_id` is null for allowed transactions and until the asynchronous case consumer has created the case. `decision` filters on `allow | review | block`. `X-Total-Count` holds the total. `GET /v1/transactions` is unchanged and still returns the stored decisions.
+
+### GET /v1/cases/{case_id}/evidence
+
+Uses the same read-only tool functions as the agent: `transaction` (decision-time snapshot), `history` (account history **retrieved now**, each row marked with whether it arrived after the decision) and `patterns` (heuristic indicators). Runs in a READ ONLY transaction.
+
+### GET /v1/cases/{case_id}/history
+
+The audit records of the case's transaction, oldest first (decision, investigation and disposition events).
+
+### GET /v1/cases/{case_id}/investigations and /questions
+
+The case's jobs of that kind, newest first (at most 20), in the same shape as the single-job endpoints.
+
+### GET /v1/cases/{case_id}/jobs/{job_id}/evidence
+
+The evidence items the run's tools returned, keyed by evidence ID, stored when the job finished: `{recorded, items, note}`. Jobs that finished before migration 006 have `recorded: false` and an explanatory note.
+
+### POST /v1/cases/{case_id}/disposition
+
+Body: `{"action": "confirm_fraud" | "false_positive" | "escalate" | "close", "expected_version": <int>, "note": <optional, ≤ 500 chars>}`. Unknown fields are rejected.
+
+| Action | Allowed from | Effect |
+|---|---|---|
+| `confirm_fraud` | open, in_review, escalated | label `confirmed_fraud`; an open case moves to `in_review` |
+| `false_positive` | open, in_review, escalated | label `legitimate`; an open case moves to `in_review` |
+| `escalate` | open, in_review | status `escalated`; label unchanged |
+| `close` | open, in_review, escalated | status `closed`, `closed_at` set; label unchanged (a case can be closed unlabeled) |
+
+A closed case accepts no further actions. Closure and the fraud label are independent. Payment decisions and simulated actions never change.
+
+- **Optimistic concurrency.** `expected_version` must equal the case's current `version`; the row is locked, and a successful change increments it. Otherwise 409 `{"code": "VERSION_CONFLICT", "message", "current_version"}` and nothing is written: no request silently overwrites another.
+- A disallowed transition returns 409 `{"code": "TRANSITION_NOT_ALLOWED", "message"}`. Another merchant's case returns 404.
+- **Atomic.** The case update, an audit record (`case.disposition_changed`) and an outbox event are written in one transaction. `disposition_by` is `merchant:<merchant_id>` for label changes; the audit actor is `{type: "merchant_api_key", merchant_id, individual_identity: null}`.
+- Returns the updated case.
+
 ## GET /health/live and /health/ready
 
 Liveness checks the API process. Readiness checks the database schema is reachable.
@@ -189,3 +256,5 @@ Since Phase 3, version-2 events also carry an optional `shadow_features` object,
 Kafka delivery (topic `risklens.transaction-decided`, key `[merchant_id, account_id]`, headers `event_id`, `schema_version`, `event_type`) is at least once. The same event can arrive more than once, and one account's events arrive in publish order, not event-time order. Consumers must deduplicate by event_id.
 
 Consumers must branch on schema_version. 
+
+**Case feedback events (Phase 5).** `case.disposition_changed` (schema_version 1) is published to the separate topic `risklens.case-feedback` with the same key and headers. Payload: `event_id`, `schema_version`, `event_type`, `merchant_id`, `account_id`, `case_id`, `transaction_id`, `action`, `note`, `previous` and `current` (`case_status`, `analyst_disposition`, `version`) and `actor`. No consumer reads this topic yet; it is the feedback input for later evaluation work.

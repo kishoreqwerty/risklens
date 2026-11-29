@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from confluent_kafka import Producer
 
 from app.database import connect
-from streaming.kafka import SUPPORTED_SCHEMA_VERSIONS, ensure_topic, partition_key, producer_config
+from streaming.kafka import EVENT_SCHEMAS, ensure_topic, partition_key, producer_config
 from streaming.settings import StreamingSettings
 
 log = logging.getLogger("risklens.publisher")
@@ -42,13 +42,18 @@ class BatchResult:
     acked_event_ids: list = field(default_factory=list)
 
 
+def topic_for(settings, event_type: str) -> str:
+    """Decision events go to the decision topic; analyst feedback to its own topic."""
+    return settings.kafka_feedback_topic if event_type == "case.disposition_changed" else settings.kafka_topic
+
+
 def publish_batch(settings, producer: Producer, *, after_ack=None) -> BatchResult:
     """Publish one batch. `after_ack(result)` is a test hook that runs after Kafka
     acknowledged the batch and before rows are marked published."""
     result = BatchResult()
     with connect(settings) as connection:
         rows = connection.execute(
-            "SELECT id, merchant_id, schema_version, payload FROM outbox_events "
+            "SELECT id, merchant_id, event_type, schema_version, payload FROM outbox_events "
             "WHERE published_at IS NULL ORDER BY created_at, id LIMIT %s FOR UPDATE SKIP LOCKED",
             (settings.publisher_batch_size,),
         ).fetchall()
@@ -64,11 +69,11 @@ def publish_batch(settings, producer: Producer, *, after_ack=None) -> BatchResul
         invalid = {}
         for row in rows:
             event_id, payload = str(row["id"]), row["payload"]
-            if row["schema_version"] not in SUPPORTED_SCHEMA_VERSIONS or not payload.get("account_id"):
-                invalid[event_id] = "Unsupported schema_version or missing account_id"
+            if row["schema_version"] not in EVENT_SCHEMAS.get(row["event_type"], ()) or not payload.get("account_id"):
+                invalid[event_id] = "Unsupported event type, schema_version or missing account_id"
                 continue
             producer.produce(
-                settings.kafka_topic,
+                topic_for(settings, row["event_type"]),
                 key=partition_key(row["merchant_id"], payload["account_id"]),
                 value=json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
                 headers={"event_id": event_id, "schema_version": str(row["schema_version"]),
@@ -105,6 +110,7 @@ def publish_batch(settings, producer: Producer, *, after_ack=None) -> BatchResul
 def run(settings, stop: threading.Event, *, idle_exit: bool = False, after_ack=None) -> dict:
     """Publish until stopped (or, with idle_exit, until no pending rows remain)."""
     ensure_topic(settings)
+    ensure_topic(settings, topic=settings.kafka_feedback_topic)
     producer = Producer(producer_config(settings))
     totals = {"published": 0, "failed": 0, "batches": 0}
     backoff = settings.publisher_idle_seconds

@@ -11,6 +11,8 @@ class StreamingSettings(BaseSettings):
     db_statement_timeout_ms: int = Field(default=5000, ge=100, le=60000)
     kafka_bootstrap_servers: str = "kafka:9092"
     kafka_topic: str = "risklens.transaction-decided"
+    # Analyst disposition feedback (Phase 5); kept off the decision topic its consumers read.
+    kafka_feedback_topic: str = "risklens.case-feedback"
     kafka_topic_partitions: int = Field(default=6, ge=1, le=256)
     kafka_delivery_timeout_ms: int = Field(default=30000, ge=1000, le=300000)
     publisher_batch_size: int = Field(default=200, ge=1, le=5000)

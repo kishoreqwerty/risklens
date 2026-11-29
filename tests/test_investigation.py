@@ -5,6 +5,7 @@ deterministic fake or scripted providers and say nothing about real model qualit
 """
 
 import json
+import logging
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -22,9 +23,11 @@ from app.database import migrate
 from app.main import create_app
 from app.settings import Settings
 from investigation import tools
+from investigation import worker as worker_module
 from investigation.providers import FakeProvider, ModelTurn, ProviderError, ScriptedProvider, ToolCall
 from investigation.rag import Document, Retriever, ingest, load_corpus
 from investigation.settings import InvestigationSettings
+from investigation.versions import execution_versions
 from investigation.worker import Worker
 from streaming.cases import reconcile
 
@@ -510,6 +513,55 @@ def test_concurrent_workers_claim_a_job_once(env):
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(lambda w: w.run_once(), workers))
     assert sum(r is not None for r in results) == 1
+
+
+STALE = {"agent_version": "react-agent-v1", "prompt_version": "investigation-prompt-v1", "tool_schema_version": "tools-v1"}
+
+
+def job_row(env, job_id):
+    return env.db.execute("SELECT status, attempts, versions, requested_versions FROM investigation_jobs WHERE id=%s",
+                          (job_id,)).fetchone()
+
+
+def test_incompatible_worker_does_not_run_a_job_requested_for_another_version(env, monkeypatch, caplog):
+    # Regression: a stale worker image (v1 code) ran a job the current API requested for v3.
+    case_id, _ = env.make_case()
+    job = env.start(case_id).json()
+    assert job["requested_versions"] == execution_versions() and job["requested_versions_recorded"] is True
+    stale = env.worker()
+    monkeypatch.setattr(worker_module, "execution_versions", lambda: dict(STALE))
+    with caplog.at_level(logging.WARNING, logger="risklens.investigation"):
+        for _ in range(3):
+            stale.run_once()
+    row = job_row(env, job["job_id"])
+    # Not claimed: still queued, no attempt used (so no retry loop), no versions recorded.
+    assert (row["status"], row["attempts"], row["versions"]) == ("queued", 0, {})
+    warnings = [r.getMessage() for r in caplog.records if job["job_id"] in r.getMessage()]
+    assert len(warnings) == 1 and "react-agent-v3" in warnings[0] and "react-agent-v1" in warnings[0]
+    monkeypatch.undo()
+    env.drive(env.worker())
+    view = env.client.get(f"/v1/cases/{case_id}/investigations/{job['job_id']}", headers=env.headers()).json()
+    assert view["status"] == "completed"
+    assert {k: view["versions"][k] for k in execution_versions()} == view["requested_versions"]
+
+
+def test_legacy_job_is_matched_by_the_versions_in_its_idempotency_key(env):
+    # Jobs created before migration 007 have no requested_versions; their key still names agent and prompt.
+    case_id, decided = env.make_case()
+    job_id = str(uuid4())
+    env.db.execute(
+        "INSERT INTO investigation_jobs (id, merchant_id, case_id, transaction_id, kind, dedup_key, request_hash) "
+        "VALUES (%s,%s,%s,%s,'investigation',%s,'legacy')",
+        (job_id, env.merchants[0], case_id, decided["transaction_id"],
+         f"investigation:{case_id}:react-agent-v1:investigation-prompt-v1"))
+    env.drive(env.worker())
+    assert job_row(env, job_id)["status"] == "queued"  # the current worker refuses it
+    view = env.client.get(f"/v1/cases/{case_id}/investigations/{job_id}", headers=env.headers()).json()
+    assert view["requested_versions"] == {"agent_version": "react-agent-v1", "prompt_version": "investigation-prompt-v1"}
+    assert view["requested_versions_recorded"] is False
+    # Repeating the request keeps the existing key's meaning: the current version gets its own job.
+    current = env.start(case_id).json()
+    assert current["job_id"] != job_id and current["requested_versions"] == execution_versions()
 
 
 def test_attempt_limit(env):

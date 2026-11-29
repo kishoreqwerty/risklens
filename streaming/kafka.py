@@ -7,7 +7,9 @@ from uuid import UUID
 from confluent_kafka import KafkaException
 from confluent_kafka.admin import AdminClient, ConfigResource, NewTopic
 
-SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)  # transaction.decided
+# Outbox event types and the schema versions the publisher accepts for each.
+EVENT_SCHEMAS = {"transaction.decided": (1, 2), "case.disposition_changed": (1,)}
 DECISIONS = ("allow", "review", "block")
 
 
@@ -41,10 +43,10 @@ def consumer_config(settings, group_id: str) -> dict:
     }
 
 
-def ensure_topic(settings, timeout: float = 30) -> None:
+def ensure_topic(settings, timeout: float = 30, topic: str | None = None) -> None:
     """Create the topic if needed and verify the properties correctness depends on."""
     admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap_servers})
-    topic = settings.kafka_topic
+    topic = topic or settings.kafka_topic
     futures = admin.create_topics([NewTopic(topic, num_partitions=settings.kafka_topic_partitions,
                                             replication_factor=1,
                                             config={"message.timestamp.type": "LogAppendTime"})])

@@ -1,6 +1,6 @@
 # RiskLens
 
-RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–4 are implemented as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
+RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–5 are implemented as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
 
 ## Status
 
@@ -10,7 +10,8 @@ RiskLens is a fraud decision and investigation platform for risk analysts. Phase
 | 2. Data contract, models, API scoring | Complete. Training, evaluation, versioning and API scoring work. Isolation Forest stays in shadow mode |
 | 3. Kafka outbox publishing, review cases, Redis features | Implemented and verified against real Kafka, Redis and PostgreSQL. Redis features run in shadow mode; PostgreSQL stays the serving feature source |
 | 4. Investigation agent, RAG, case APIs | Implemented and verified offline (full suite with fake providers against real PostgreSQL/pgvector, Kafka and Redis). Two opt-in live runs; neither ended complete (see below). Live calls are disabled by default |
-| 5–8 | Specifications only; not started |
+| 5. Analyst dashboard | Implemented and verified locally: React + TypeScript dashboard on the real API, dispositions with optimistic concurrency, audit and feedback events, Playwright journey against a real local stack. Sign-in is a local-development merchant key held in memory; analyst accounts and roles are **not** implemented |
+| 6–8 | Specifications only; not started |
 
 Current verified results, limitations and reproduction commands: docs/STATUS.md. Model results: docs/MODEL_REPORT.md. Data provenance: docs/DATA_CARD.md.
 
@@ -56,11 +57,20 @@ Phase 4:
 - **Limits of the checks:** the deterministic keyword, money, novelty and required-evidence checks are limited safeguards. They are not proof that every generated claim is correct; analyst review is required.
 - **Future live tests:** rebuild the live-test image first (`docker compose --profile live-test build live-investigation-test`), because `docker compose run` reuses an existing image with older code.
 
+Phase 5:
+- React 19 + TypeScript dashboard (`dashboard/`, Vite): overview counts, recent transactions, case queue with filters, sort and pagination, case details, investigations and case questions, dispositions, audit history, and API status.
+- Decision-time evidence is labelled separately from history retrieved now; unavailable model scores show as "Unavailable", never 0; completed, incomplete and failed investigations are visually distinct; cited evidence opens from the run's stored evidence snapshot; fake-provider output is labelled as not a model investigation.
+- Dispositions (Confirm fraud, False positive, Escalate, Close) with a documented transition table. Closure is separate from the fraud label. Optimistic concurrency (`expected_version`) means no analyst silently overwrites another. Each change writes the case, an audit record and a `case.disposition_changed` outbox event in one transaction; the publisher sends these to their own Kafka topic.
+- New merchant-scoped endpoints (docs/API.md) and migrations 006–007. Existing endpoints and the decision path are unchanged.
+- Workers only run jobs requested for their own agent, prompt and tool-schema versions, so a stale worker image cannot silently run a job meant for another version.
+- Local-development sign-in: paste a merchant API key; it stays in browser memory only (not saved; a reload signs out). It identifies a merchant, not an individual analyst.
+- **Verification** (details in docs/STATUS.md): backend suite 189 passed, 1 skipped (paid live test), ruff clean; dashboard typecheck, lint, 35 unit/component tests and build pass; Playwright journey 3 passed against an isolated local stack with the fake provider; read-only check against the real development data at desktop and narrow widths. No paid calls were made.
+
 Runtime model providers: models are trained and served locally with XGBoost 3.4.1 (CPU build) and scikit-learn 1.9.1. No external model API is called in Phases 1–3. Phase 4 can call the OpenAI API only when explicitly enabled (see docs/OPERATIONS.md); it is off by default.
 
 ## Planned
 
-React dashboard, evaluation, monitoring, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
+Analyst accounts and role authorization, agent/model evaluation, monitoring, release hardening, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
 
 ## Start locally
 
@@ -73,6 +83,8 @@ docker compose build api
 docker compose run --rm api python -m app.database
 docker compose up -d --wait api
 ```
+
+Compose builds a **separate image for each service**. `docker compose build api` rebuilds only the API; the investigation worker, publisher and consumers keep their old code until you rebuild them too. After pulling or changing code, rebuild every service you run, for example `docker compose --profile investigation --profile streaming build`, then recreate the running ones (`up -d --build <service>`).
 
 Open http://localhost:8000/docs. Read `.env` locally and copy the generated demo-merchant-a key into the X-API-Key field for an endpoint. Do not publish that file.
 
@@ -94,6 +106,21 @@ docker compose exec api ruff check .
 docker compose --profile streaming up -d --wait kafka redis
 docker compose exec -e TEST_KAFKA_BOOTSTRAP_SERVERS=kafka:9092 -e TEST_REDIS_URL=redis://redis:6379/15 api python -c "import os, subprocess; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); subprocess.run(['pytest','-q','-rs'],env=env,check=True)"
 ```
+
+Dashboard checks (no backend or credentials needed; the same steps run in CI):
+
+```sh
+cd dashboard && npm ci && npm run typecheck && npm run lint && npm test && npm run build
+```
+
+End-to-end journey against a real, isolated local stack (fresh merchants in `risklens_test`, the fake worker, no paid calls; the development database is not touched):
+
+```sh
+cd dashboard && npx playwright install chromium && cd ..
+./scripts/dashboard_e2e.sh
+```
+
+It needs the `db` and `api` services running and the `risklens_test` database. It uses its own ports (API 8001, dashboard 5199; override with `E2E_API_PORT` / `E2E_UI_PORT`) and stops before starting anything if either is in use. Its Vite server has a private cache, so it can run while your own `npm run dev` is open. Logs, Playwright output and screenshots go to a temporary directory whose path is printed at the end.
 
 Create the test database only once. If it already exists, run the next command. Tests clean up only their own uniquely identified merchant records. Without TEST_DATABASE_URL, database integration tests skip; without TEST_KAFKA_BOOTSTRAP_SERVERS and TEST_REDIS_URL, the streaming tests skip. `-rs` lists any skips.
 
@@ -164,10 +191,36 @@ Redis shadow mode (decisions still use PostgreSQL features): `FEATURE_SHADOW_SOU
 docker compose build db && docker compose up -d --wait db              # adds pgvector; keeps the data volume
 docker compose run --rm api python -m app.database                      # migration 004
 docker compose run --rm --no-deps api python -m investigation.rag ingest
-INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d investigation-worker
+INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build investigation-worker
 ```
 
 Then `POST /v1/cases/{case_id}/investigations` and poll `GET /v1/cases/{case_id}/investigations/{job_id}` (docs/API.md). With the default `INVESTIGATION_PROVIDER=disabled`, jobs fail with `PROVIDER_DISABLED`.
+
+## Analyst dashboard (Phase 5)
+
+Needs Node.js 24 (verified with 24.18.0) and the API from "Start locally". Upgrading an existing checkout (migrations 006–007; data is kept):
+
+```sh
+docker compose --profile investigation --profile streaming build
+docker compose run --rm api python -m app.database
+docker compose up -d --wait api
+```
+
+```sh
+docker compose up -d --wait db api
+cd dashboard
+npm ci
+npm run dev
+```
+
+Open **http://127.0.0.1:5173** and paste the `demo-merchant-a` key from `MERCHANT_API_KEYS` in your local `.env`. The key is held in this tab's memory only, so a reload signs you out. Vite proxies `/api` to `RISKLENS_API_URL` (default `http://127.0.0.1:8000`); for another backend run `RISKLENS_API_URL=http://127.0.0.1:8001 npm run dev`. Polling and paging are set with `VITE_POLL_INITIAL_MS`, `VITE_POLL_MAX_MS`, `VITE_POLL_TIMEOUT_MS` and `VITE_PAGE_SIZE` (docs/OPERATIONS.md). Never put a key in a `VITE_*` variable: those are compiled into the public bundle.
+
+Optional, for a demo:
+- **Investigations offline:** `INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build investigation-worker` (`--build` matters: an old worker image keeps old code, and a worker only runs jobs requested for its own versions). Results are labelled "Fake provider output … not a model investigation". Without a worker, requested jobs stay queued; with the default `disabled` provider they fail with `PROVIDER_DISABLED`. No paid call is made unless you explicitly configure OpenAI (docs/OPERATIONS.md).
+- **More synthetic cases:** `docker compose exec api python -m scripts.seed_dashboard_demo --merchant demo-merchant-a --prefix demo`, then `docker compose run --rm api python -m streaming.cases --reconcile` (or run the streaming case consumer) to create the cases.
+- **Feedback events to Kafka:** run the streaming publisher (`docker compose --profile streaming up -d --build publisher`); until then `case.disposition_changed` events wait in the outbox.
+
+Production preview: `npm run build && npm run preview` (http://127.0.0.1:4173, same proxy).
 
 ## Configuration
 

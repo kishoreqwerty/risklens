@@ -13,4 +13,4 @@
 
 Complete one phase at a time. Record what works, remaining limitations, exact test commands, and observed measurements in STATUS.md. Avoid resume numbers until experiments support them.
 
-Phases 1 and 2 are implemented and verified locally (docs/STATUS.md). Phases 3–8 are implementation specifications. The finished target has one investigation agent that uses multiple tools. Splitting it into specialized agents is an optional measured extension.
+Phases 1–5 are implemented and verified locally (docs/STATUS.md). Phase 5 uses a documented local-development merchant-key sign-in; analyst accounts and role checks from the Phase 5 deliverable are not implemented yet. Phases 6–8 are implementation specifications. The finished target has one investigation agent that uses multiple tools. Splitting it into specialized agents is an optional measured extension.

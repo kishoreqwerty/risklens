@@ -587,3 +587,40 @@ def test_idle_partitions_stay_fresh_while_other_partitions_are_busy(stack):
             thread.join(30)
     assert sorted(watermarks) == list(range(PARTITIONS))
     assert min(watermarks.values()) > started * 1000  # every partition reported during the traffic
+
+
+def test_disposition_feedback_goes_to_its_own_topic(stack):
+    from app import cases as case_logic
+    from streaming.kafka import ensure_topic
+
+    stack.streaming.kafka_feedback_topic = stack.streaming.kafka_topic + "-feedback"
+    ensure_topic(stack.streaming, topic=stack.streaming.kafka_feedback_topic)
+    app = stack.make_app(model_bundle_path=None)
+    stack.post(app, amount_minor=100000)  # rule review -> case
+    database = Database(stack.streaming)
+    try:
+        cases.reconcile(database.get(), stack.merchants[0])
+        case_id = stack.query("SELECT id FROM review_cases WHERE merchant_id=%s", (stack.merchants[0],))[0]["id"]
+        with connect(stack.base) as connection:
+            case_logic.apply_disposition(connection, stack.merchants[0], case_id, "confirm_fraud", 1, None)
+    finally:
+        database.close()
+    publish(stack)
+    decided = read_topic(stack, 1)
+    assert [dict(m.headers())["event_type"].decode() for m in decided] == ["transaction.decided"]
+    feedback = Consumer({"bootstrap.servers": stack.streaming.kafka_bootstrap_servers, "group.id": uuid4().hex,
+                         "auto.offset.reset": "earliest"})
+    feedback.subscribe([stack.streaming.kafka_feedback_topic])
+    message, deadline = None, time.monotonic() + 30
+    while message is None and time.monotonic() < deadline:
+        candidate = feedback.poll(0.5)
+        if candidate is not None and not candidate.error():
+            message = candidate
+    feedback.close()
+    AdminClient({"bootstrap.servers": stack.streaming.kafka_bootstrap_servers}).delete_topics(
+        [stack.streaming.kafka_feedback_topic])
+    event = json.loads(message.value())
+    assert (event["event_type"], event["action"], event["current"]["analyst_disposition"]) == (
+        "case.disposition_changed", "confirm_fraud", "confirmed_fraud")
+    assert message.key() == partition_key(stack.merchants[0], "acct-1")
+    assert our_pending(stack) == 0

@@ -1,14 +1,15 @@
 # Current implementation status
 
-Updated 2026-11-28.
+Updated 2026-11-29.
 
 ## Current phase
 
-Phases 1–3 are complete and committed (`4389453`). Phase 4 (investigation agent, RAG, case APIs) is implemented and **verified offline** (full suite below). It is not committed yet. Phase 5 has not started.
+Phases 1–4 are complete and committed (`932bae5`). Phase 5 (analyst dashboard) is implemented and verified locally (Phase 5 results below). It is not committed yet. Phases 6–8 have not started.
 
 - **Phase 1–2:** transaction API, persistence, idempotency, synthetic-data models and API scoring. Isolation Forest stays in shadow mode. The API runs rules-only by default.
 - **Phase 3:** Kafka publisher, review cases, Redis features. PostgreSQL remains the serving feature source; Redis serving is implemented but disabled.
 - **Phase 4:** one LangGraph ReAct agent with four read-only tools, pgvector retrieval over a synthetic playbook corpus, merchant-scoped case and investigation APIs, and an atomic live-call token budget. Verified offline with fake providers. **Two live runs (2026-11-29); neither was marked complete** (run 1: truncated output; run 2: model-reported insufficient evidence). Run 2 verified the money handling and truncation recovery. The revised completion semantics have been tested **offline only**. See Phase 4 results.
+- **Phase 5:** React + TypeScript analyst dashboard on the real API; dispositions with a transition table, optimistic concurrency, audit records and feedback events written atomically; evidence snapshots for citations. Sign-in is a local-development merchant key held in browser memory. **Analyst accounts and role authorization are not implemented.**
 - Everything runs as a local Docker Compose development system. Nothing is deployed. All data are synthetic, and no result here is a real-world fraud-accuracy or model-quality claim.
 
 **Phase 4 review summary (2026-11-29)**
@@ -108,6 +109,98 @@ No threshold was tuned on the test set.
 **Affected development decisions.** Simulator run `f169744e5a724d559db801277c9877c8` on `demo-merchant-a` had 30 `demo_retail` transactions scored before the category check existed. 7 were escalated allow → review by the model. Their IDs are listed in docs/MODEL_REPORT.md, finding 5. They are preserved as stored, not deleted or rewritten.
 
 **Concurrency limitation.** Documented in docs/ARCHITECTURE.md (event-time versus commit-visible history) and carried into docs/phases/03-streaming.md as consistency requirements. There is no per-account serialization and no strict velocity enforcement. Velocity features can undercount under concurrent or late-arriving same-account traffic.
+
+## Phase 5 results (2026-11-29)
+
+**What was built.**
+- `dashboard/`: React 19.3.1, react-router-dom 7.18.7, TypeScript 6.0.3, Vite 8.4.0, Vitest 5.1.2, ESLint 10.16.0, Playwright 1.65.1, verified on Node 24.18.0. TypeScript 7 was not used because typescript-eslint 8.74 supports TypeScript < 6.1.
+- Views: overview, transactions, case queue, case detail, API status. Filters, sort and page are in the URL, so opening a case and going back keeps them.
+- Backend additions (all merchant-scoped; docs/API.md): `GET /v1/whoami`, `/v1/overview`, `/v1/transaction-summaries`, `/v1/cases` filters/sort/`X-Total-Count`, `/v1/cases/{id}/evidence`, `/history`, `/investigations`, `/questions`, `/jobs/{job_id}/evidence`, and `POST /v1/cases/{id}/disposition`.
+- Migration 006: `escalated` case status, `closed_at` (with a consistency constraint), a merchant/created index, and `investigation_jobs.evidence_snapshot`. Migrations 001–005 are unchanged.
+- `case.disposition_changed` events go to their own topic, `risklens.case-feedback`. The decision-path outbox reads (Redis pipeline check, evidence tools) now filter on `event_type = 'transaction.decided'`.
+- Not changed: decision rules, API scoring configuration (rules-only by default), PostgreSQL as the serving feature source, Isolation Forest shadow mode, investigation providers (fake/disabled by default).
+
+**Authentication decision.** The Phase 5 specification asks for analyst authentication and merchant/role authorization. What exists is a documented local-development approach: the analyst pastes a merchant API key, which lives only in React state (never in localStorage, sessionStorage, cookies or the bundle; a reload signs out). Audit records name the actor as `merchant_api_key` with `individual_identity: null`. Analyst accounts and roles remain open.
+
+**Problems found and fixed during verification.**
+- *Double-click race.* The investigation and disposition guards read React state, so two clicks in the same tick both passed. They now use a ref; a component test fails with the old guard and passes with the new one. The backend was already idempotent for investigations, and a duplicate disposition would have received a 409.
+- *Page remount on refresh.* Refreshing a case after a finished job or a disposition replaced the whole page with a loading state. A reload now keeps the previous data until the new data arrives, and disposition buttons are disabled while the case reloads (the shown version may be stale).
+- *Test teardown on a fresh database.* `tests/test_dashboard_api.py` deleted from LangGraph checkpoint tables that do not exist until a checkpointer has run. On a fresh CI database this aborted the teardown, left pending outbox rows and broke a later streaming test. It now skips missing tables.
+- *UI clarity.* Pattern indicators showed decision badges ("Review"/"No action"); they now read "Triggered"/"Not triggered". Narrow tables now scroll sideways instead of wrapping dates over four lines, and the first column links to the case.
+
+**Verification.**
+- Frontend: `npm run typecheck` passed, `npm run lint` 0 problems, `npm test` **24 passed**, `npm run build` passed (JS 300,521 bytes). The CI dashboard job was replicated in a clean copy with `npm ci`; it passed.
+- Bundle scan: no localStorage, sessionStorage, cookie or IndexedDB use; none of the configured merchant keys and no credential variable names appear in the built files.
+- Backend, in a local replica of the CI job (fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3): `ruff check .` clean; **186 passed, 1 skipped** (the intentionally disabled paid live test), 0 warnings, 200 s. One earlier full run during this phase had 2 failures and 4 setup errors, all in Phase 3 Redis/Kafka timing tests (Kafka timeouts, a Redis read before the last event was applied). That run coincided with an unrelated container using about 7.7 CPUs of the shared Docker VM. The identical code then passed in full, but that cause is inferred from the timing and was not proven.
+- End-to-end (`scripts/dashboard_e2e.sh`; Playwright, Chromium; isolated API container against `risklens_test` with two freshly generated merchants, the fake worker and Vite): **3 passed**. Covered:
+  - overview totals equal the API's counts; transactions view (allowed rows have no case; a review row opens its case and the back link returns to the same filter);
+  - queue filter preserved across opening a case; USD 1,000.00 from 100000 minor units; unscored model fields shown as "Unavailable";
+  - two clicks in the same tick send **one** start request, and the API lists exactly one job; the fake run completes and is labelled "not a model investigation"; a cited evidence item opens from the stored snapshot; a case question completes;
+  - Confirm fraud (version 2), then an escalation through the API (version 3), then False positive in the stale page: a conflict message ("now version 3; you saw version 2"), nothing overwritten; "Load latest" shows Escalated + Confirmed fraud; the audit history shows both `case.disposition_changed` records;
+  - a real `PROVIDER_DISABLED` failure is rendered as failed with its reason;
+  - merchant B cannot open merchant A's case (shown as not found).
+  The script removes its containers and the generated merchants' rows on exit.
+- Real development data, read-only (no dispositions, investigations or seeding): signed in as demo-merchant-a; overview 244 transactions (74 allow / 90 review / 80 block), 170 open unlabeled cases, 1 failed investigation; queue, case detail and narrow queue rendered; browser storage empty after sign-in; reload returns to sign-in; 0 console errors.
+- Screens inspected at 1366 px and 390 px (overview, transactions, queue, case detail, investigation, disposition conflict).
+- Development database: checksums of all 24,295 transactions, 452 cases, 2 investigation jobs and the development database's live-token ledger (0/0; never charged) were identical before migration 006 and after all Phase 5 work. The API was rebuilt and recreated with `MODEL_BUNDLE_PATH` empty, `FEATURE_SOURCE=postgres` and no shadow source.
+- No OpenAI call was made in Phase 5.
+
+**Limitations.**
+1. No analyst accounts, roles or individual attribution (see the authentication decision). Not suitable beyond local development.
+2. Polling, not SSE. Other analysts' changes appear on reload; concurrent edits are detected on save (409), not pushed live.
+3. No consumer reads `risklens.case-feedback` yet; the events are input for Phase 6 evaluation.
+4. Offset pagination: rows can shift between pages while new decisions arrive.
+5. Jobs that finished before migration 006 have no evidence snapshot; their citations show an explanatory note instead.
+6. The browser journey used the fake provider only. Rendering of a live-model run is covered by component tests, not by a browser run.
+7. Chromium only; no formal accessibility audit; not measured with large data volumes. The dashboard runs from the Vite dev or preview server; there is no production hosting, TLS or CSP yet.
+8. GitHub Actions has not run the updated workflow; the CI jobs were replicated locally.
+
+## Phase 5 walkthrough cleanup (2026-11-29)
+
+A manual walkthrough of the dashboard on the development data found the issues below. Each fix was verified as listed.
+
+**Stale investigation worker (E).**
+- *Finding.* A fake investigation (job `af7de702`, case `4818d20f`) ran with `react-agent-v1` / `investigation-prompt-v1` and the old `amount_far_above_account_median` indicator. Cause: the `investigation-worker` image was built 2026-11-28 20:07 UTC from early Phase 4 code. Compose builds one image per service, and rebuilding the API never rebuilt the worker. The job was new (created 2026-11-29 19:56 UTC through the v3 API, so its idempotency key names v3) and its recorded versions were accurate: the worker really ran v1. No configuration overrides versions.
+- *Fix.* The API now records each job's `requested_versions` (agent, prompt, tool schema; migration 007). Workers claim only jobs requested for their own versions; older jobs are matched by the versions in their idempotency key. An incompatible worker leaves the job queued (no attempt used, so no retry loop) and logs one warning per job naming both version sets. The job view reports requested versions, and the dashboard warns when a finished job ran with different versions.
+- *Preserved.* Job `af7de702`, its key and result, and the older v1 job `2c055731` are unchanged (checksums below). Re-requesting an investigation for case `4818d20f` still returns `af7de702`, as idempotency requires; the dashboard now labels it "did not use the versions it was requested for".
+- *Regression tests* (`tests/test_investigation.py`): a worker running v1 versions leaves a v3-requested job queued with 0 attempts and logs once, after which a compatible worker completes it; a pre-migration job whose key names v1 is not claimed by the current worker and reports `requested_versions_recorded: false`. Both tests fail against the old `claim`, which had no version filter.
+- *Docs.* README and OPERATIONS now say that rebuilding the API does not rebuild other service images, and the startup and upgrade commands rebuild all RiskLens services (`--build` on the worker). Correction: an earlier report in this session said `--build` had been added to the README worker command; that edit had not been made and is made now.
+- All five RiskLens service images (api, investigation-worker, publisher, case-consumer, feature-worker) were rebuilt from the same source. The API (rules-only, `FEATURE_SOURCE=postgres`, no shadow) and the worker (`INVESTIGATION_PROVIDER=fake`) were recreated and report identical execution versions. Streaming services remain stopped. The `trainer` and `live-investigation-test` images were not rebuilt.
+
+**Overview metrics (B).** Every card is filtered on `transactions.created_at`, including cases and investigation jobs, which are counted by their transaction's decision time, not by job time. This was the documented behavior, kept and now stated plainly on the page (`range.basis`). Investigation jobs are broken down by the provider that actually ran them: fake provider, live model, or no provider reached. The page says fake completions do not show a successful live-model investigation, and that job counts can differ from the queue's latest-investigation filter.
+
+**Evidence semantics (C).**
+- Indicators whose input is missing now show "Not evaluated" with the reason (no model score; no decision-time features; no prior transactions in the window), instead of "Not triggered". A model score of 0 is still a real score (unit-tested).
+- *Same-second history row.* Case `96448543` showed a history row at the case's second. At full precision it occurred at 19:12:04.148 and the case at 19:12:04.508 (0.360 s later), and it was stored before the decision. The history tool's contract is "strictly before the case's `occurred_at`" at full precision. The model-feature contract uses whole seconds and excludes same-second rows. They are deliberately different, so this is not a violation. The dashboard now shows such rows with milliseconds and a "Same second as case" badge explaining that the row was not counted in the model's features.
+- Decision-time snapshots and history retrieved later stay separately labelled.
+
+**Audit notes (D).** The walkthrough's synthetic note was saved: audit record 24311 (case `4818d20f`, `false_positive`) holds "UI test on synthetic data: treating this purchase as legitimate." The two `close` records have empty notes, shown as "No note"; nothing was backfilled. The audit history now shows each change's transition, the note (as text; an HTML-looking note is unit- and browser-tested to render literally) and the attribution "merchant API key (merchant); no individual analyst recorded". The three `case.disposition_changed` feedback events are still pending in the outbox because the publisher is not running.
+
+**Labels and readability (A).** "Review cases" is now "Total cases", and case links read "View case" with status badges outside the link. Citations show readable labels ("Original decision", "History: transaction 1a2b3c4d", "Indicator: …") with the full ID in the tooltip and inspector. Evidence shows common fields readably, with the exact saved JSON under "Raw JSON". Column names and the long validation explanation moved into expandable details.
+
+**Harness isolation.** Vite 8 refuses a second dev server that shares a project's cache directory, which blocked the e2e script while the walkthrough's own dashboard was running. A first fix (`--bypass-lock`) was replaced by real isolation in `scripts/dashboard_e2e.sh`. Vite runs with a private cache directory (`RISKLENS_VITE_CACHE_DIR`, so no shared lock or dependency cache) on its own port (5199; API 8001). The script refuses to start if either port accepts connections, puts logs, Playwright output and screenshots in a temporary directory, uses per-run container names, and stops only its own Vite process (started directly, not through `npx`). Verified with a developer dev server running on 5174: 3 passed, and that server's process, responses and `node_modules/.vite` contents were unchanged. Pointing the script at port 5174 stopped it before anything started (exit 2).
+
+**Verification.**
+- Frontend: typecheck passed, lint 0 problems, **35 tests passed** (11 new: evidence labels, indicator states incl. zero score, millisecond timestamps, same-second row, audit note text-safety and attribution, missing note, version-mismatch warning, Overview basis and provider split), build passed.
+- Backend focused: `tests/test_dashboard_api.py` 12 passed; selected investigation tests (incl. the two new compatibility tests) 7 passed.
+- Backend full, in the local CI replica (fresh pgvector PostgreSQL, Kafka, Redis): `ruff check .` clean; **189 passed, 1 skipped** (the intentionally disabled paid live test), 0 warnings, 197 s. The two compatibility tests were also run with the version filter disabled (a test-only plugin restoring the old claim): both fail, confirming they detect the bug.
+- End-to-end (`scripts/dashboard_e2e.sh`, fake provider): **3 passed**. Added checks: requested and executed versions match and are recorded; citations show readable labels with the full ID in the tooltip and dialog; raw JSON opens; a disposition note containing HTML is saved exactly and rendered as text; attribution and "No note" appear.
+- Development data, read-only browser check (no non-GET requests, 0 console errors): Overview basis and provider table; case `96448543` shows the same-second badge and "Not evaluated" for the model-score and velocity indicators; case `4818d20f` shows the saved note and the v1 mismatch warning. Desktop and 390 px inspected.
+- Development database before and after migration 007 and all rebuilds: identical checksums for 24,295 transactions, 452 cases, 5 investigation jobs (status, reason, versions, result and idempotency key), 24,312 audit records, and the development database's live-token ledger (0/0; never charged). No OpenAI call was made.
+
+**Budget ledgers (clarified 2026-11-29).** There are two separate ledgers, one per database:
+- `risklens` (development): 0 reserved / 0 charged. No live call has ever run against it; this is the "0/0" above.
+- `risklens_test`: 0 reserved / **38,851 charged**, last updated 2026-11-29 07:40 UTC (live run 2), unchanged since. This is the Phase 4 live-test accounting (22,384 + 16,467; 46,149 of the 85,000 budget remaining). It was neither reset nor reconstructed.
+- The per-call `provider_calls` rows and the two live jobs no longer exist in `risklens_test`: the live test runs inside the shared test fixture, whose teardown deletes its merchants' jobs and provider calls. The run details survive in the two git-ignored reports in `artifacts/live-runs/` (their ledger snapshots read 22,384 and 38,851 charged), and the aggregate survives in the ledger row.
+- *Risk.* The budget tests' `budget_row` fixture zeroes the singleton `risklens_test` ledger for each test and restores it afterwards. Focused Phase 5 runs included those tests against `risklens_test`, and the ledger still reads 38,851. A test process killed mid-test could leave it at zero, however. Full-suite runs in this phase used the disposable CI replica, not `risklens_test`. Not changed in Phase 5.
+
+**Still open (Phase 5 limitations).**
+1. **Individual analyst accounts and roles are pending.** Sign-in is a local-development merchant API key held in browser memory; actions are attributed to the merchant key, never to a person.
+2. **Incompatible jobs wait for a matching worker.** A job requested for versions no running worker has stays queued indefinitely, without retries. The dashboard stops polling after its timeout and names the versions it is waiting for; the worker logs a warning.
+3. **Legacy question jobs lack version checks.** Question jobs created before migration 007 have no requested versions (their idempotency keys do not name versions), so any worker may run them. None are waiting.
+4. **Feedback events await the stopped publisher.** The three `case.disposition_changed` events from the walkthrough are pending in the outbox because the publisher is not running, and nothing consumes `risklens.case-feedback` yet.
+5. **Earlier streaming timing failures remain unexplained.** One full run had 2 failures and 4 setup errors in Phase 3 Redis/Kafka timing tests during heavy host load. Later runs passed, but the cause was not demonstrated.
+6. **Both historical live investigations ended incomplete** (Phase 4: run 1 truncated output, run 2 model-reported insufficient evidence). Phase 5 used only fake and disabled providers; retrieval is still lexical (hashed word vectors), and fake-provider results say nothing about live-model quality.
 
 ## Phase 4 results (2026-11-28)
 
@@ -420,6 +513,8 @@ The replay sent the same account's next transaction a median of 450 ms after the
 
 ## Verification completed
 
+Phase 5 (2026-11-29): see Phase 5 results and the walkthrough cleanup above.
+
 Phase 3 checkpoint run (2026-11-28, after the final rebuild):
 - `docker compose exec api ruff check .`: all checks passed.
 - Full suite with real PostgreSQL, Kafka and Redis: **101 passed, 0 failed, 0 skipped**, 1 warning (StarletteDeprecationWarning from the test client).
@@ -445,6 +540,14 @@ docker compose exec api printenv MODEL_BUNDLE_PATH
 docker compose logs api | grep "Loaded model"
 docker compose --profile ml run --rm --no-deps trainer python -m scripts.replay_dataset --label model
 docker compose up -d --wait api   # back to rule-only (no MODEL_BUNDLE_PATH in the shell or .env)
+```
+
+```sh
+# Phase 5 (dashboard)
+docker compose build api && docker compose run --rm api python -m app.database && docker compose up -d --wait api
+cd dashboard && npm ci && npm run typecheck && npm run lint && npm test && npm run build
+npx playwright install chromium && cd .. && ./scripts/dashboard_e2e.sh
+cd dashboard && npm run dev                 # then open http://127.0.0.1:5173
 ```
 
 ```sh
@@ -478,8 +581,14 @@ Each replay writes `artifacts/replays/<run_id>/summary.json`. Repeat runs give i
 8. **PostgreSQL backend termination** (signal 13) under host saturation: the cause was not determined.
 9. Data and model scope as before: synthetic single-generator data, assumed USD/UTC, uncalibrated probabilities.
 
-No LangGraph agent, RAG index, React dashboard, telemetry stack or AWS deployment exists yet.
+10. Phase 5 limitations are listed under Phase 5 results (analyst identity and roles above all).
+
+No evaluation benchmark, telemetry stack or AWS deployment exists yet.
 
 ## Next action
+
+Review Phase 5 (dashboard and docs), then decide on analyst authentication and roles before any shared use. Any further live investigation still needs your explicit authorization and a rebuild of the `live-investigation-test` image.
+
+Earlier note (Phase 4):
 
 Review the outcome-semantics fix. Any further live run needs your explicit authorization (46,149 of the 85,000-token budget remain) and a rebuild of the `live-investigation-test` image first, so it contains the v3 code. Phase 5 has not started.

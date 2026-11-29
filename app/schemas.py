@@ -64,21 +64,72 @@ class Decision(BaseModel):
     model_assessment: ModelAssessment | None = None
 
 
+class LatestInvestigation(BaseModel):
+    job_id: str
+    status: str
+    status_reason: str | None
+    provider: str | None
+
+
 class CaseView(BaseModel):
     case_id: str
     transaction_id: str
     account_id: str
+    external_id: str | None = None
     decision: Literal["review", "block"]
     simulated_action: Literal["none", "simulated_block"]
     reason_codes: list[str]
     rules_version: str
     rules_digest: str
     model_assessment: dict | None
-    case_status: str
+    case_status: Literal["open", "in_review", "escalated", "closed"]
     analyst_disposition: str | None
+    disposition_by: str | None = None
+    disposition_at: datetime | None = None
+    closed_at: datetime | None = None
+    version: int = 1
     created_by: str
     decision_created_at: datetime
     created_at: datetime
+    merchant_category: str | None = None
+    occurred_at: str | None = None
+    amount_minor: int | None = None
+    amount_major: str | None = None
+    currency: str | None = None
+    amount_major_note: str | None = None
+    allowed_actions: list[str] = []
+    latest_investigation: LatestInvestigation | None = None
+
+
+class TransactionSummary(BaseModel):
+    """Dashboard row for one stored decision. case_id is null for allowed transactions and until the
+    asynchronous case consumer has created the case."""
+
+    transaction_id: str
+    external_id: str
+    account_id: str
+    merchant_category: str | None = None
+    occurred_at: str | None = None
+    amount_minor: int
+    amount_major: str | None = None
+    currency: str
+    amount_major_note: str | None = None
+    decision: Literal["allow", "review", "block"]
+    simulated_action: Literal["none", "simulated_block"]
+    reason_codes: list[str]
+    rules_version: str
+    model_status: str | None = None
+    fraud_probability: float | None = None
+    decided_at: datetime
+    case_id: str | None = None
+    case_status: str | None = None
+
+
+class DispositionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["confirm_fraud", "false_positive", "escalate", "close"]
+    expected_version: int = Field(ge=1)
+    note: str | None = Field(default=None, max_length=500)
 
 
 class InvestigationView(BaseModel):
@@ -96,3 +147,7 @@ class InvestigationView(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    # Versions the API requested the job for; a worker runs it only if they match its own. For jobs
+    # created before migration 007 they are derived from the idempotency key (recorded = false).
+    requested_versions: dict | None = None
+    requested_versions_recorded: bool = False

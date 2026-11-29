@@ -85,7 +85,7 @@ Never delete individual feature keys by hand: rebuild detection relies on the `i
 docker compose build db && docker compose up -d --wait db             # PostgreSQL 16 + pgvector, same volume
 docker compose run --rm api python -m app.database                     # migration 004
 docker compose run --rm --no-deps api python -m investigation.rag ingest
-INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d investigation-worker
+INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build investigation-worker
 docker compose --profile investigation logs --tail=50 investigation-worker
 docker compose --profile investigation stop investigation-worker
 ```
@@ -149,6 +149,28 @@ The test passes when the run ends `completed` or `incomplete` with live usage re
 
 
 **Credentials.** `OPENAI_API_KEY` goes only in the git-ignored `.env.openai`, which only the investigation worker loads. The API container never receives it. Settings store it as a secret value that is never printed. LangSmith tracing is pinned off (`LANGSMITH_TRACING=false`).
+
+## Analyst dashboard (Phase 5)
+
+Upgrade an existing installation (data and volumes are kept; migration 006 only adds a status value, two nullable columns, constraints and an index; migration 007 adds one nullable column). Compose builds a separate image per service, so `docker compose build api` alone leaves the worker, publisher and consumers on old code:
+
+```sh
+docker compose --profile investigation --profile streaming build   # every RiskLens service image
+docker compose run --rm api python -m app.database          # migrations 006-007
+docker compose up -d --wait api
+# If you run them: rebuild so the worker stores evidence snapshots and the publisher knows the feedback topic.
+docker compose --profile investigation up -d --build investigation-worker
+docker compose --profile streaming up -d --build publisher
+```
+
+- **Dashboard does not start: port 5173 in use.** Vite binds 127.0.0.1:5173 with `strictPort`. Run `npm run dev -- --port 5174` and open that port. Another app listening on `localhost:5173` over IPv6 can answer `http://localhost:5173` instead of the dashboard, so open `http://127.0.0.1:5173`.
+- **"That API key was not accepted."** The dashboard proxies `/api` to `RISKLENS_API_URL` (default `http://127.0.0.1:8000`). Check the API is healthy and that the key is one of the `MERCHANT_API_KEYS` in `.env`. Reloading the page signs out by design (the key is held in memory only).
+- **"Not found for this merchant".** The case belongs to another merchant or does not exist. This is the API's tenant isolation (404), not a dashboard bug.
+- **"This case was changed by another request".** A 409 `VERSION_CONFLICT`: someone saved a change after you loaded the case. Nothing of yours was written. Use **Load latest**, review, and act again.
+- **Investigation stays queued and the worker logs "Not running … job …: requested for …".** The job was requested for different agent/prompt/tool-schema versions than the worker runs (usually a stale worker image). Workers never claim such jobs, so no attempt is used and nothing retries. Rebuild and recreate the worker from the same source as the API (`docker compose --profile investigation up -d --build investigation-worker`); it then runs the job. A finished job that shows "did not use the versions it was requested for" was run by an outdated worker before this check existed.
+- **Investigation stays queued / "Stopped checking after N s".** No investigation worker is running, or it is busy. Polling backs off up to `VITE_POLL_MAX_MS` and stops after `VITE_POLL_TIMEOUT_MS`; reload the case to check again. Start a worker with `INVESTIGATION_PROVIDER=fake` for offline demos (see Investigations above). With no provider, jobs fail with `PROVIDER_DISABLED`, which the dashboard shows as a failed run.
+- **Feedback events stay pending.** `case.disposition_changed` events wait in the outbox until the publisher runs (streaming profile). Dispositions themselves are already committed.
+- **Polling and URL settings** are build-time Vite variables (`dashboard/.env.local`, git-ignored): `VITE_API_BASE_URL` (default `/api`), `VITE_POLL_INITIAL_MS` (1000), `VITE_POLL_MAX_MS` (10000), `VITE_POLL_TIMEOUT_MS` (300000), `VITE_PAGE_SIZE` (20). Never put a key in these: anything `VITE_*` is compiled into public JavaScript.
 
 ## Docker is very slow or services turn unhealthy
 

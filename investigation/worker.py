@@ -13,6 +13,7 @@ Investigations never touch transaction scoring: they only read stored data and w
 provider-call, checkpoint and audit rows.
 """
 
+import json
 import logging
 import signal
 import socket
@@ -33,9 +34,26 @@ from investigation.rag import Retriever
 from investigation.schemas import RESULT_SCHEMA_VERSION
 from investigation.settings import InvestigationSettings
 from investigation.tools import TOOL_SCHEMA_VERSION, tool_schema_sha256
-from investigation.versions import AGENT_VERSION
+from investigation.versions import AGENT_VERSION, execution_versions
 
 log = logging.getLogger("risklens.investigation")
+
+
+def evidence_snapshot(state: dict) -> dict:
+    """Evidence items exactly as the tools returned them during this run, keyed by evidence ID."""
+    registered = set(state.get("evidence", {}))
+    items = {}
+    for message in state.get("messages", []):
+        if message.get("role") != "tool":
+            continue
+        try:
+            observation = json.loads(message["content"])
+        except (TypeError, ValueError):
+            continue
+        for item in observation.get("evidence", []) if isinstance(observation, dict) else []:
+            if item.get("evidence_id") in registered:
+                items[item["evidence_id"]] = item
+    return items
 
 
 def make_provider(settings):
@@ -48,6 +66,7 @@ def make_provider(settings):
 
 class Worker:
     def __init__(self, settings, provider=None, retriever=None, worker_id=None, sleep=None):
+        self.refused: set = set()  # jobs already reported as requested for other versions
         self.settings = settings
         self.provider = provider if provider is not None else make_provider(settings)
         self.retriever = retriever if retriever is not None else Retriever(settings)
@@ -98,16 +117,32 @@ class Worker:
 
     def run_once(self) -> dict | None:
         """Claim and process one job. Returns the job's final row values, or None if idle."""
+        compatible = execution_versions()
         with self.connect() as connection:
-            job = jobs.claim(connection, self.worker_id, self.settings.investigation_lease_seconds)
+            job = jobs.claim(connection, self.worker_id, self.settings.investigation_lease_seconds, compatible)
+            if job is None:
+                self._report_incompatible(connection, compatible)
         if job is None:
             return None
         return self.process(job)
 
+    def _report_incompatible(self, connection, compatible: dict):
+        """Log each waiting job this worker refuses because it was requested for other versions."""
+        for row in jobs.incompatible_waiting(connection, compatible):
+            if row["id"] in self.refused:
+                continue
+            if len(self.refused) > 10000:
+                self.refused.clear()
+            self.refused.add(row["id"])
+            log.warning("Not running %s job %s: requested for %s, but this worker runs %s. Rebuild and recreate "
+                        "the investigation worker from the same source as the API.", row["kind"], row["id"],
+                        row["requested_versions"], compatible)
+
     def process(self, job: dict) -> dict:
-        def finish(status, reason, result=None, usage=None, actions=None):
+        def finish(status, reason, result=None, usage=None, actions=None, evidence=None):
             with self.connect() as connection:
-                if not jobs.finish(connection, job, self.worker_id, status, reason, result, usage, actions):
+                if not jobs.finish(connection, job, self.worker_id, status, reason, result, usage, actions,
+                                   evidence):
                     log.warning("Lost the lease on job %s; result discarded", job["id"])
             return {"job_id": str(job["id"]), "status": status, "reason": reason}
 
@@ -133,7 +168,8 @@ class Worker:
         outcome = state.get("outcome") or agent.ended("incomplete", "NO_OUTCOME")
         usage = {**agent.usage_summary(state, self.settings, self.provider), "resumed": resumed}
         result = {k: v for k, v in outcome.items() if k not in ("status", "reason")}
-        return finish(outcome["status"], outcome["reason"], result, usage, state.get("actions", []))
+        return finish(outcome["status"], outcome["reason"], result, usage, state.get("actions", []),
+                      evidence_snapshot(state))
 
     def _heartbeat(self, job_id, stop: threading.Event):
         interval = max(1.0, self.settings.investigation_lease_seconds / 3)

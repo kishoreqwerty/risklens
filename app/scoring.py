@@ -173,7 +173,7 @@ class RedisHistory:
         behind = connection.execute(
             "SELECT count(*) AS n FROM transactions t JOIN outbox_events o ON o.transaction_id = t.id "
             "WHERE t.merchant_id=%s AND t.account_id=%s AND t.occurred_at >= %s AND t.occurred_at < %s "
-            "AND (o.published_at IS NULL OR o.published_at >= %s)",
+            "AND o.event_type = 'transaction.decided' AND (o.published_at IS NULL OR o.published_at >= %s)",
             (merchant_id, transaction.account_id, datetime.fromtimestamp(window_start, UTC),
              datetime.fromtimestamp(event_second, UTC), watermark - self.grace),
         ).fetchone()["n"]

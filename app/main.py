@@ -12,13 +12,21 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
+from app import cases
 from app.database import connect
 from app.model_policy import apply_policy
 from app.rules import Rules
-from app.schemas import CaseView, Decision, InvestigationView, TransactionInput
+from app.schemas import (
+    CaseView,
+    Decision,
+    DispositionRequest,
+    InvestigationView,
+    TransactionInput,
+    TransactionSummary,
+)
 from app.scoring import ModelService
 from app.settings import Settings
-from investigation import jobs
+from investigation import jobs, tools
 from investigation.schemas import CaseQuestion
 
 # Version 2 adds decision.model_assessment and model_features. Version-1 events are kept as stored.
@@ -46,7 +54,7 @@ def create_app(settings: Settings | None = None):
             connection.execute("SELECT id FROM transactions LIMIT 0")
         yield
 
-    app = FastAPI(title="RiskLens", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="RiskLens", version="0.3.0", lifespan=lifespan)
 
     def merchant(x_api_key: Annotated[str | None, Header()] = None):
         if x_api_key:
@@ -215,10 +223,6 @@ def create_app(settings: Settings | None = None):
     # question only records a job; investigations run in a separate worker and never affect
     # transaction scoring or payment decisions.
 
-    def case_view(row) -> CaseView:
-        return CaseView(case_id=str(row["id"]), transaction_id=str(row["transaction_id"]),
-                        **{k: row[k] for k in CaseView.model_fields if k not in ("case_id", "transaction_id")})
-
     def job_view(row) -> InvestigationView:
         return InvestigationView(job_id=str(row["id"]), case_id=str(row["case_id"]),
                                  **{k: row[k] for k in InvestigationView.model_fields if k not in ("job_id", "case_id")})
@@ -229,28 +233,130 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(404, "Case not found")
         return case
 
+    @app.get("/v1/whoami")
+    def whoami(merchant_id: Annotated[str, Depends(merchant)]):
+        """What the API key identifies: a merchant only, never an individual analyst."""
+        return {"merchant_id": merchant_id, "identity": "merchant API key",
+                "individual_identity": None, "roles": None,
+                "note": "Authentication identifies the merchant only; analyst identity and roles are not implemented."}
+
+    @app.get("/v1/overview")
+    def get_overview(
+        merchant_id: Annotated[str, Depends(merchant)],
+        start: Annotated[datetime | None, Query(alias="from")] = None,
+        end: Annotated[datetime | None, Query(alias="to")] = None,
+    ):
+        """Merchant-scoped counts from stored rows; the range applies to decision time."""
+        with connect(settings) as connection:
+            return cases.overview(connection, merchant_id, start, end)
+
+    @app.get("/v1/transaction-summaries", response_model=list[TransactionSummary])
+    def list_transaction_summaries(
+        response: Response,
+        merchant_id: Annotated[str, Depends(merchant)],
+        decision: Annotated[str | None, Query(pattern="^(allow|review|block)$")] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    ):
+        # Read-only dashboard view; GET /v1/transactions keeps returning the stored Decision objects.
+        with connect(settings) as connection:
+            rows, total = cases.list_transactions(connection, merchant_id, decision=decision, limit=limit,
+                                                  offset=offset)
+        response.headers["X-Total-Count"] = str(total)
+        return rows
+
     @app.get("/v1/cases", response_model=list[CaseView])
     def list_cases(
+        response: Response,
         merchant_id: Annotated[str, Depends(merchant)],
-        status: Annotated[str | None, Query(pattern="^(open|in_review|closed)$")] = None,
+        status: Annotated[str | None, Query(pattern="^(open|in_review|escalated|closed)$")] = None,
+        decision: Annotated[str | None, Query(pattern="^(review|block)$")] = None,
+        disposition: Annotated[str | None, Query(
+            pattern="^(confirmed_fraud|legitimate|inconclusive|unlabeled)$")] = None,
+        investigation: Annotated[str | None, Query(
+            pattern="^(none|queued|running|completed|incomplete|failed)$")] = None,
+        sort: Annotated[str, Query(pattern="^(created_desc|created_asc|amount_desc|amount_asc)$")] = "created_desc",
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     ):
         with connect(settings) as connection:
-            rows = connection.execute(
-                "SELECT * FROM review_cases WHERE merchant_id=%s AND (%s::text IS NULL OR case_status=%s) "
-                "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
-                (merchant_id, status, status, limit, offset)).fetchall()
-        return [case_view(row) for row in rows]
+            rows, total = cases.list_cases(connection, merchant_id, status=status, decision=decision,
+                                           disposition=disposition, investigation=investigation, sort=sort,
+                                           limit=limit, offset=offset)
+        response.headers["X-Total-Count"] = str(total)
+        return rows
 
     @app.get("/v1/cases/{case_id}", response_model=CaseView)
     def get_case(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
         with connect(settings) as connection:
-            row = connection.execute("SELECT * FROM review_cases WHERE id=%s AND merchant_id=%s",
-                                     (case_id, merchant_id)).fetchone()
+            row = cases.get_case(connection, merchant_id, case_id)
         if row is None:
             raise HTTPException(404, "Case not found")
-        return case_view(row)
+        return row
+
+    @app.get("/v1/cases/{case_id}/evidence")
+    def get_case_evidence(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        """The same read-only evidence the investigation tools return, scoped to this merchant.
+        decision_time items were stored with the decision; retrieved_now items are read now."""
+        with connect(settings) as connection:
+            owned_case(connection, merchant_id, case_id)
+            with connection.transaction():
+                connection.execute("SET TRANSACTION READ ONLY")
+                context = tools.ToolContext(connection, merchant_id, str(case_id))
+                return {
+                    "transaction": tools.get_transaction_evidence(context, tools.CaseArgs(case_id=case_id)),
+                    "history": tools.get_account_history(context, tools.HistoryArgs(case_id=case_id, limit=50)),
+                    "patterns": tools.inspect_fraud_patterns(context, tools.CaseArgs(case_id=case_id)),
+                }
+
+    @app.get("/v1/cases/{case_id}/history")
+    def get_case_history(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            records = cases.history(connection, merchant_id, case_id)
+        if records is None:
+            raise HTTPException(404, "Case not found")
+        return records
+
+    @app.post("/v1/cases/{case_id}/disposition", response_model=CaseView)
+    def set_disposition(case_id: UUID, body: DispositionRequest, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            try:
+                row = cases.apply_disposition(connection, merchant_id, case_id, body.action, body.expected_version,
+                                              body.note)
+            except cases.VersionConflict as conflict:
+                raise HTTPException(409, {"code": "VERSION_CONFLICT", "message": str(conflict),
+                                          "current_version": conflict.current["version"]}) from conflict
+            except cases.TransitionError as error:
+                raise HTTPException(409, {"code": "TRANSITION_NOT_ALLOWED", "message": str(error)}) from error
+        if row is None:
+            raise HTTPException(404, "Case not found")
+        return row
+
+    @app.get("/v1/cases/{case_id}/investigations", response_model=list[InvestigationView])
+    def list_investigations(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            owned_case(connection, merchant_id, case_id)
+            return [job_view(r) for r in jobs.list_jobs(connection, merchant_id, case_id, "investigation")]
+
+    @app.get("/v1/cases/{case_id}/questions", response_model=list[InvestigationView])
+    def list_questions(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            owned_case(connection, merchant_id, case_id)
+            return [job_view(r) for r in jobs.list_jobs(connection, merchant_id, case_id, "question")]
+
+    @app.get("/v1/cases/{case_id}/jobs/{job_id}/evidence")
+    def get_job_evidence(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        """Evidence exactly as the run's tools returned it (snapshot stored when the job finished)."""
+        with connect(settings) as connection:
+            row = connection.execute(
+                "SELECT evidence_snapshot FROM investigation_jobs WHERE id=%s AND merchant_id=%s AND case_id=%s",
+                (job_id, merchant_id, case_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        snapshot = row["evidence_snapshot"]
+        return {"recorded": snapshot is not None, "items": snapshot or {},
+                "note": None if snapshot is not None else "Evidence snapshot was not recorded for this run "
+                                                          "(job finished before snapshots were stored)."}
 
     @app.post("/v1/cases/{case_id}/investigations", response_model=InvestigationView, status_code=202)
     def start_investigation(case_id: UUID, response: Response, merchant_id: Annotated[str, Depends(merchant)]):

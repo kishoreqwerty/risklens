@@ -118,7 +118,8 @@ def get_transaction_evidence(context: ToolContext, args: CaseArgs) -> dict:
     decision = case["stored_decision"]
     event = context.connection.execute(
         "SELECT schema_version, payload->'model_features' AS features FROM outbox_events "
-        "WHERE merchant_id = %s AND transaction_id = %s ORDER BY created_at LIMIT 1",
+        "WHERE merchant_id = %s AND transaction_id = %s AND event_type = 'transaction.decided' "
+        "ORDER BY created_at LIMIT 1",
         (context.merchant_id, transaction_id)).fetchone()
     features = event["features"] if event else None
     request = case["request"]
@@ -218,7 +219,7 @@ def inspect_fraud_patterns(context: ToolContext, args: CaseArgs) -> dict:
     assessment = decision.get("model_assessment") or {}
     event = context.connection.execute(
         "SELECT payload->'model_features' AS features FROM outbox_events WHERE merchant_id=%s AND transaction_id=%s "
-        "LIMIT 1", (context.merchant_id, transaction_id)).fetchone()
+        "AND event_type = 'transaction.decided' ORDER BY created_at LIMIT 1", (context.merchant_id, transaction_id)).fetchone()
     features = (event or {}).get("features") or {}
     _, rows = _history(context, case, WINDOW_DAYS, 50)
     currency = case["request"]["currency"]
