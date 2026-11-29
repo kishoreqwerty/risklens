@@ -1,6 +1,8 @@
 services:
   db:
-    image: postgres:16-bookworm
+    # postgres:16-bookworm plus pgvector (db/Dockerfile). Uses the existing data volume.
+    build: ./db
+    image: risklens-postgres:16-pgvector
     environment:
       POSTGRES_USER: risklens
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/setup_local.py first}
@@ -127,5 +129,42 @@ services:
       kafka: {condition: service_healthy}
       redis: {condition: service_healthy}
     restart: unless-stopped
+  # ---- Phase 4 investigations (profile "investigation") ----------------------------
+  investigation-worker:
+    build: .
+    profiles: [investigation]
+    command: [python, -m, investigation.worker]
+    env_file:
+      - .env
+      # OpenAI credentials live only here (git-ignored) and reach only this service.
+      - path: .env.openai
+        required: false
+    environment:
+      # disabled (default) | fake (offline, deterministic) | openai (needs .env.openai settings)
+      INVESTIGATION_PROVIDER: ${INVESTIGATION_PROVIDER:-disabled}
+      LANGSMITH_TRACING: "false"
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+  # One-off, opt-in paid test runner (profile "live-test"). It is the only service besides the
+  # investigation worker that loads .env.openai; the API service never receives the key.
+  # It runs one investigation on a synthetic case in the risklens_test database.
+  live-investigation-test:
+    build: .
+    profiles: [live-test]
+    env_file:
+      - .env
+      - path: .env.openai
+        required: true
+    environment:
+      RUN_LIVE_OPENAI_TESTS: "1"
+      INVESTIGATION_PROVIDER: openai
+      LANGSMITH_TRACING: "false"
+    command:
+      - python
+      - -c
+      - "import os, subprocess, sys; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); sys.exit(subprocess.run(['pytest','-q','-s','-rs','tests/test_investigation.py','-k','live_openai'], env=env).returncode)"
+    depends_on:
+      db: {condition: service_healthy}
 volumes:
   postgres_data:

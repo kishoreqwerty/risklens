@@ -1,0 +1,19 @@
+{
+  "description": "Small author-labeled retrieval check for the synthetic playbook corpus. Labels name the document a correct answer should come from. This is a sanity check, not a benchmark.",
+  "queries": [
+    {"query": "many small transactions in one hour", "relevant": ["pb-card-testing-velocity"]},
+    {"query": "burst of purchases to test a stolen card", "relevant": ["pb-card-testing-velocity"]},
+    {"query": "new merchant category and amount far above usual", "relevant": ["pb-account-takeover"]},
+    {"query": "device and login data are not available", "relevant": ["pb-account-takeover"]},
+    {"query": "amount review threshold reason code", "relevant": ["pb-high-value-review"]},
+    {"query": "large travel booking on a long-standing account", "relevant": ["pb-high-value-review", "pb-legitimate-explanations"]},
+    {"query": "is the fraud probability calibrated", "relevant": ["pb-model-score-interpretation"]},
+    {"query": "anomaly score shadow mode seasonal volume", "relevant": ["pb-model-score-interpretation"]},
+    {"query": "missing score null fallback reason", "relevant": ["pb-model-score-interpretation"]},
+    {"query": "holiday gift shopping explains higher spending", "relevant": ["pb-legitimate-explanations"]},
+    {"query": "retries after a failed payment create similar transactions", "relevant": ["pb-legitimate-explanations", "pb-card-testing-velocity"]},
+    {"query": "what to do when evidence is insufficient", "relevant": ["pb-case-handling"]},
+    {"query": "valid evidence id does not prove the claim", "relevant": ["pb-case-handling"]},
+    {"query": "history retrieved later includes late transactions", "relevant": ["pb-case-handling", "pb-card-testing-velocity"]}
+  ]
+}

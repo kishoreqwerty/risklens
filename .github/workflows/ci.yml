@@ -5,7 +5,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-bookworm
+        # PostgreSQL 16 on bookworm with pgvector (local Compose builds the same major version from db/Dockerfile).
+        image: pgvector/pgvector:0.8.7-pg16-bookworm
         env:
           POSTGRES_USER: risklens
           POSTGRES_PASSWORD: ci-disposable-password
@@ -43,6 +44,9 @@ jobs:
       TEST_DATABASE_URL: postgresql://risklens:ci-disposable-password@localhost:5432/risklens_test
       TEST_KAFKA_BOOTSTRAP_SERVERS: localhost:9092
       TEST_REDIS_URL: redis://localhost:6379/15
+      # Investigation tests use only the fake provider; live OpenAI tests stay skipped in CI.
+      INVESTIGATION_PROVIDER: fake
+      LANGSMITH_TRACING: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

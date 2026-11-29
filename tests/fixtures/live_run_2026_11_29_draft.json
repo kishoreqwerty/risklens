@@ -1,0 +1,25 @@
+{
+  "description": "Rejected draft from the 2026-11-29 live run (gpt-5.4-mini-2026-03-17). It misread minor units as dollars. Amounts below are the authoritative evidence values.",
+  "draft_texts": [
+    "Decision-time evidence shows a USD 100,000 travel-category transaction on account acct-1 was reviewed due to amount exceeding the demo review threshold. No model score was available and no decision-time feature set was recorded. Retrieved-now history shows only three prior 30-day retail transactions around USD 2,500 each, so this transaction is far above the recent account norm and in a new category for the account. These signals are consistent with elevated risk, but they are also compatible with a legitimate large travel purchase or other planned large expense. Because the model was unavailable and there is no decision-time behavioral context beyond amount, the evidence supports review rather than a fraud conclusion.",
+    "USD 100,000 transaction was reviewed at decision time for amount above the demo threshold",
+    "No decision-time model assessment was available",
+    "Decision-time features were not recorded",
+    "Transaction amount is far above the account's 30-day median prior spend",
+    "Travel is a new category for the account in the 30-day history",
+    "The only triggered deterministic rule was the amount review threshold"
+  ],
+  "currency": "USD",
+  "amounts_minor": {
+    "request": 100000,
+    "history": [
+      2500,
+      2501,
+      2502
+    ],
+    "history_total": 7503,
+    "prior_30d_median": 2501,
+    "review_threshold": 100000,
+    "block_threshold": 500000
+  }
+}

@@ -78,9 +78,9 @@ Retention, history-limit and malformed-row problems give `invalid_features` (`OU
 
 **Measured status:** the Redis source is implemented and tested but not enabled. In a back-to-back replay, commit → features applied was p50 0.38 s and p95 2.1 s, so most requests for recently active accounts fell back with `FEATURE_PIPELINE_BEHIND`. PostgreSQL stays the serving source (docs/STATUS.md).
 
-### Not implemented
+### Investigation worker (Phase 4)
 
-The investigation worker (LangGraph, OpenAI) is Phase 4.
+`investigation/worker.py` claims leased jobs and runs one LangGraph ReAct agent (`investigation/agent.py`): model → read-only tools → model, until a validated `submit_findings` or a budget or retry limit. State is checkpointed in PostgreSQL after every node (thread ID = job ID), so a restarted worker resumes. Live calls reserve an upper-bound token budget atomically before each request (`investigation/budget.py`). Tools (`investigation/tools.py`) take merchant and case from the job, never from the model, and run in READ ONLY transactions. Retrieval (`investigation/rag.py`) runs pgvector cosine search over versioned synthetic playbooks. The configured `feature-hash-v1` vectors are hashed word and word-pair counts, so retrieval today is lexical matching expressed as vectors, not semantic embedding search, and there is no hybrid search. OpenAI embeddings are configurable but have not been run. Investigations only read stored data and write job, provider-call, checkpoint and audit rows: they cannot change decisions or cases, and scoring does not depend on them. Details are in docs/AGENT_DESIGN.md and docs/API.md.
 
 ## Analyst experience
 

@@ -62,3 +62,37 @@ class Decision(BaseModel):
     created_at: datetime
     # Absent on decisions stored before model scoring existed (returned as null).
     model_assessment: ModelAssessment | None = None
+
+
+class CaseView(BaseModel):
+    case_id: str
+    transaction_id: str
+    account_id: str
+    decision: Literal["review", "block"]
+    simulated_action: Literal["none", "simulated_block"]
+    reason_codes: list[str]
+    rules_version: str
+    rules_digest: str
+    model_assessment: dict | None
+    case_status: str
+    analyst_disposition: str | None
+    created_by: str
+    decision_created_at: datetime
+    created_at: datetime
+
+
+class InvestigationView(BaseModel):
+    job_id: str
+    case_id: str
+    kind: Literal["investigation", "question"]
+    status: Literal["queued", "running", "completed", "incomplete", "failed"]
+    status_reason: str | None
+    question: dict | None
+    attempts: int
+    versions: dict
+    result: dict | None
+    usage: dict
+    actions: list[dict]
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None

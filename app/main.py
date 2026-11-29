@@ -15,9 +15,11 @@ from psycopg.types.json import Jsonb
 from app.database import connect
 from app.model_policy import apply_policy
 from app.rules import Rules
-from app.schemas import Decision, TransactionInput
+from app.schemas import CaseView, Decision, InvestigationView, TransactionInput
 from app.scoring import ModelService
 from app.settings import Settings
+from investigation import jobs
+from investigation.schemas import CaseQuestion
 
 # Version 2 adds decision.model_assessment and model_features. Version-1 events are kept as stored.
 EVENT_SCHEMA_VERSION = 2
@@ -207,5 +209,92 @@ def create_app(settings: Settings | None = None):
                 (merchant_id, limit, offset),
             ).fetchall()
         return [row["decision"] for row in rows]
+
+    # ---- Cases and investigations (Phase 4) ------------------------------------------
+    # Merchant identity comes only from the API key. Starting an investigation or asking a
+    # question only records a job; investigations run in a separate worker and never affect
+    # transaction scoring or payment decisions.
+
+    def case_view(row) -> CaseView:
+        return CaseView(case_id=str(row["id"]), transaction_id=str(row["transaction_id"]),
+                        **{k: row[k] for k in CaseView.model_fields if k not in ("case_id", "transaction_id")})
+
+    def job_view(row) -> InvestigationView:
+        return InvestigationView(job_id=str(row["id"]), case_id=str(row["case_id"]),
+                                 **{k: row[k] for k in InvestigationView.model_fields if k not in ("job_id", "case_id")})
+
+    def owned_case(connection, merchant_id, case_id):
+        case = jobs.find_case(connection, merchant_id, case_id)
+        if case is None:
+            raise HTTPException(404, "Case not found")
+        return case
+
+    @app.get("/v1/cases", response_model=list[CaseView])
+    def list_cases(
+        merchant_id: Annotated[str, Depends(merchant)],
+        status: Annotated[str | None, Query(pattern="^(open|in_review|closed)$")] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    ):
+        with connect(settings) as connection:
+            rows = connection.execute(
+                "SELECT * FROM review_cases WHERE merchant_id=%s AND (%s::text IS NULL OR case_status=%s) "
+                "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+                (merchant_id, status, status, limit, offset)).fetchall()
+        return [case_view(row) for row in rows]
+
+    @app.get("/v1/cases/{case_id}", response_model=CaseView)
+    def get_case(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            row = connection.execute("SELECT * FROM review_cases WHERE id=%s AND merchant_id=%s",
+                                     (case_id, merchant_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Case not found")
+        return case_view(row)
+
+    @app.post("/v1/cases/{case_id}/investigations", response_model=InvestigationView, status_code=202)
+    def start_investigation(case_id: UUID, response: Response, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            case = owned_case(connection, merchant_id, case_id)
+            row, created = jobs.create_job(connection, merchant_id, case, "investigation",
+                                           jobs.investigation_dedup_key(case_id), None)
+        if not created:
+            response.status_code = 200
+        return job_view(row)
+
+    @app.get("/v1/cases/{case_id}/investigations/{job_id}", response_model=InvestigationView)
+    def get_investigation(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            row = jobs.get_job(connection, merchant_id, case_id, job_id, "investigation")
+        if row is None:
+            raise HTTPException(404, "Investigation not found")
+        return job_view(row)
+
+    @app.post("/v1/cases/{case_id}/questions", response_model=InvestigationView, status_code=202)
+    def ask_question(
+        case_id: UUID,
+        body: CaseQuestion,
+        response: Response,
+        merchant_id: Annotated[str, Depends(merchant)],
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")],
+    ):
+        with connect(settings) as connection:
+            case = owned_case(connection, merchant_id, case_id)
+            try:
+                row, created = jobs.create_job(connection, merchant_id, case, "question",
+                                               f"question:{idempotency_key}", body.model_dump())
+            except jobs.Conflict as error:
+                raise HTTPException(409, str(error)) from error
+        if not created:
+            response.status_code = 200
+        return job_view(row)
+
+    @app.get("/v1/cases/{case_id}/questions/{job_id}", response_model=InvestigationView)
+    def get_question(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+        with connect(settings) as connection:
+            row = jobs.get_job(connection, merchant_id, case_id, job_id, "question")
+        if row is None:
+            raise HTTPException(404, "Question not found")
+        return job_view(row)
 
     return app

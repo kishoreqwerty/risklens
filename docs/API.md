@@ -66,6 +66,112 @@ Returns the saved decision. Unknown IDs and another merchant's IDs return 404.
 
 Merchant-scoped recent decisions. limit is 1–100. Offset pagination is adequate for the initial API; switch to stable cursor pagination for live dashboard feeds.
 
+## Cases and investigations (Phase 4)
+
+All endpoints use the same `X-API-Key` merchant authentication. The merchant always comes from the key; cases, jobs and evidence of other merchants return 404. Investigations are asynchronous. Starting one only records a job, which a separate worker runs. They never change payment decisions, case status or analyst dispositions, and they perform no financial actions.
+
+### GET /v1/cases?status=open&limit=20&offset=0 and GET /v1/cases/{case_id}
+
+Merchant-scoped review cases (Phase 3) with: `decision`, `simulated_action`, `reason_codes`, rule and model provenance, `case_status` and `analyst_disposition`.
+
+### POST /v1/cases/{case_id}/investigations
+
+- Idempotent: returns 202 for a new job, and 200 with the same job for every later request for the same case and agent/prompt version.
+- Records an `investigation.requested` audit event.
+
+### GET /v1/cases/{case_id}/investigations/{job_id}
+
+| Field | Meaning |
+|---|---|
+| `status` | `queued`, `running`, `completed`, `incomplete` or `failed` |
+| `status_reason` | `OK`, or an actionable reason (table below) |
+| `versions` | agent, prompt (version and SHA-256), tool schema (version and SHA-256), provider, model, live flag, retrieval index, corpus document versions, limits, library versions |
+| `usage` | rounds, tool calls, provider calls, retries, repairs, input and output tokens (`tokens_are_estimates` is true for the fake provider), estimated cost when prices are configured, elapsed time, resumed |
+| `actions` | per step: tool, arguments, duration, returned evidence IDs, error code |
+| `result` | `{result, validation}`; on rejected or failed runs, `detail` and possibly `rejected_submission` |
+
+`result.result` holds:
+- `case_id`, `outcome` (`complete` or `insufficient_evidence`), `summary`;
+- `observed_signals[{signal, evidence_ids}]`, `evidence_references`, `plausible_legitimate_explanations[{explanation, evidence_ids}]` (phrased as possibilities), `conflicting_evidence[{description, evidence_ids (at least 2)}]` (optional);
+- `recommended_analyst_checks`, `missing_information`, `limitations`.
+
+**Outcome semantics (result schema `investigation-result-v2`).** Completion is about the workflow, not certainty about fraud.
+
+| `outcome` / status | Meaning |
+|---|---|
+| `complete`, status `completed` | The required evidence was retrieved and summarized, with limitations and unresolved questions recorded. No fraud verdict is required. Uncertain or conflicting evidence (described in `conflicting_evidence`) is a normal complete result for analyst review. |
+| `insufficient_evidence`, status `incomplete` (`INSUFFICIENT_EVIDENCE`) | Required evidence was unavailable or unusable, so the task could not be done |
+
+The application checks required-evidence availability against the evidence IDs the tools actually returned:
+- `complete` without the required evidence is rejected with a repair listing the tools to call, then ends `REQUIRED_EVIDENCE_MISSING`.
+- `insufficient_evidence` while all required evidence is present is rejected with a repair explaining that uncertainty about fraud is not insufficient evidence, then ends `MODEL_REPORTED_INSUFFICIENT_EVIDENCE`.
+
+| Request | Required evidence (tools) | Optional |
+|---|---|---|
+| investigation | decision and request (`get_transaction_evidence`), account history (`get_account_history`) | fraud patterns, guidance |
+| question `explain_decision` | decision, request | fraud patterns |
+| question `account_activity` | decision, request, history | |
+| question `pattern_check` | decision, request, fraud patterns | history |
+| question `guidance` | decision, request, guidance (`retrieve_guidance`) | |
+
+`validation` reports:
+- the schema and case ID checks, and that every cited evidence ID was returned by a tool during this run;
+- whether the decision evidence was retrieved;
+- `money_mentions_checked` and `money_mentions_match_evidence`: every money amount in the text must equal an `amount_major` value with the same currency returned by a tool;
+- `guidance_retrieved`, with a `guidance_note` when no playbook was retrieved;
+- `required_evidence`, `required_evidence_missing` and `required_tools_that_reported_errors`.
+
+These checks show where cited facts and amounts came from. They do not prove that claims are supported or that other statements are correct, so analyst review is required.
+
+Truncation is detected from the provider-reported stop reason (`finish_reason = "length"`), not inferred from invalid JSON. The repair message states the output limit and asks for a compact result: a summary of at most 600 characters and at most 3 items per list.
+
+Guidance retrieval is optional except for `guidance` questions: the model decides whether to call `retrieve_guidance`. If none was retrieved, a sentence that positively refers to playbooks or guidance is rejected (`UNRETRIEVED_GUIDANCE_CLAIM` after repairs). Stating that guidance was not retrieved or unavailable is allowed.
+
+History novelty is scoped to the retrieved window: the indicators are `category_not_seen_in_window` and `amount_far_above_window_median`, each carrying a `scope` note.
+
+| status | status_reason |
+|---|---|
+| completed | `OK` |
+| incomplete | `ROUND_LIMIT`, `TIME_LIMIT`, `OUTPUT_TOKEN_BUDGET`, `INPUT_TOKEN_BUDGET`, `MALFORMED_MODEL_OUTPUT`, `OUTPUT_TRUNCATED` (provider stopped at the per-call output limit), `INVALID_FINAL_OUTPUT`, `INVALID_EVIDENCE_REFERENCES`, `UNSUPPORTED_MONEY_AMOUNTS`, `UNRETRIEVED_GUIDANCE_CLAIM`, `UNSUPPORTED_NOVELTY_CLAIM` (first-time or first-ever wording beyond the retrieved window), `REQUIRED_EVIDENCE_MISSING`, `INSUFFICIENT_EVIDENCE`, `MODEL_REPORTED_INSUFFICIENT_EVIDENCE`, `NO_OUTCOME` |
+| failed | `PROVIDER_DISABLED`, `PROVIDER_<KIND>` (non-transient, for example `PROVIDER_AUTH`, `PROVIDER_BAD_REQUEST`), `PROVIDER_<KIND>_RETRIES_EXHAUSTED` (timeout, rate_limited, unavailable), `PROVIDER_ERROR`, `LIVE_TOKEN_BUDGET_EXHAUSTED`, `ATTEMPTS_EXHAUSTED` |
+
+### POST /v1/cases/{case_id}/questions
+
+- Requires an `Idempotency-Key` header. A repeat with the same body returns 200 with the same job; a different body under the same key returns 409.
+- Body: `{"intent": "explain_decision" | "account_activity" | "pattern_check" | "guidance", "question": "<3–300 characters>"}`. Extra fields are rejected (422).
+- Each intent may use only certain tools:
+
+  | intent | Allowed tools |
+  |---|---|
+  | `explain_decision` | transaction evidence, fraud patterns |
+  | `account_activity` | transaction evidence, account history |
+  | `pattern_check` | transaction evidence, account history, fraud patterns |
+  | `guidance` | transaction evidence, guidance retrieval |
+
+- The question is passed to the model as quoted data.
+
+### GET /v1/cases/{case_id}/questions/{job_id}
+
+Same shape as an investigation. `result.result` holds `answer`, `supporting_evidence[{signal, evidence_ids}]`, `evidence_references`, `missing_information` and `limitations`.
+
+### Tools available to the agent (read-only, schema `tools-v3`)
+
+Every tool checks that `case_id` is the job's case and belongs to the job's merchant (`CASE_OUT_OF_SCOPE`, `CASE_NOT_FOUND`), and runs in a READ ONLY transaction.
+
+**Money in tool output (`tools-v2` and later).** Every monetary value (transaction amounts, history totals per currency, medians, rule thresholds) has three fields:
+- `amount_minor`: authoritative integer minor units;
+- `amount_major`: an exact string computed with Decimal and the ISO 4217 number of decimal places, for example `"1000.00"` for 100000 USD minor units;
+- `currency`.
+
+Currencies without a configured precision get no `amount_major` and a note; no precision is assumed. Decision evidence includes `reason_meanings` (amount rules apply **at or above** their threshold) and `rule_thresholds`. Thresholds are shown only when the current rules file has the same digest as the decision's `rules_digest`.
+
+| Tool | Returns |
+|---|---|
+| `get_transaction_evidence` | Request, decision, model assessment and decision-time features. These are `decision_time` snapshots stored with the decision. Case status is `retrieved_now`. |
+| `get_account_history` | Same account, before the case transaction by event time, window ≤ 30 days, ≤ 50 rows, retrieved now. `arrived_after_decision` flags rows that were not visible when the decision was made. |
+| `inspect_fraud_patterns` | Deterministic indicators computed by code (demonstration thresholds), each with basis evidence IDs and plausible legitimate explanations |
+| `retrieve_guidance` | Up to 5 chunks of the synthetic playbooks, with document/chunk IDs, versions, provenance and `untrusted_text` |
+
 ## GET /health/live and /health/ready
 
 Liveness checks the API process. Readiness checks the database schema is reachable.

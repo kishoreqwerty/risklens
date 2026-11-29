@@ -4,12 +4,21 @@ Updated 2026-11-28.
 
 ## Current phase
 
-Phases 1–3 are implemented and verified locally. Phase 3 (Kafka outbox publishing, review cases, Redis behavioral features) is awaiting review; Phase 4 has not started.
+Phases 1–3 are complete and committed (`4389453`). Phase 4 (investigation agent, RAG, case APIs) is implemented and **verified offline** (full suite below). It is not committed yet. Phase 5 has not started.
 
-- **Phase 1 (complete):** transaction API, rules, PostgreSQL persistence, idempotency (including concurrent retries), audit records and transactional outbox.
-- **Phase 2 (complete):** synthetic-dataset training and evaluation, versioned model bundles, and optional API scoring with a rule-only fallback. Isolation Forest stays in shadow mode.
-- **Phase 3 (implemented, verified):** publisher, case consumer, Redis feature worker, a feature-source switch, and Redis shadow mode. **PostgreSQL remains the serving feature source.** The Redis source is not enabled; see the measured fallback rate below.
-- Everything runs as a local Docker Compose development system. Nothing is deployed. All data and transactions are synthetic, and no result here is a real-world fraud-accuracy claim.
+- **Phase 1–2:** transaction API, persistence, idempotency, synthetic-data models and API scoring. Isolation Forest stays in shadow mode. The API runs rules-only by default.
+- **Phase 3:** Kafka publisher, review cases, Redis features. PostgreSQL remains the serving feature source; Redis serving is implemented but disabled.
+- **Phase 4:** one LangGraph ReAct agent with four read-only tools, pgvector retrieval over a synthetic playbook corpus, merchant-scoped case and investigation APIs, and an atomic live-call token budget. Verified offline with fake providers. **Two live runs (2026-11-29); neither was marked complete** (run 1: truncated output; run 2: model-reported insufficient evidence). Run 2 verified the money handling and truncation recovery. The revised completion semantics have been tested **offline only**. See Phase 4 results.
+- Everything runs as a local Docker Compose development system. Nothing is deployed. All data are synthetic, and no result here is a real-world fraud-accuracy or model-quality claim.
+
+**Phase 4 review summary (2026-11-29)**
+- **Tests:** 174 passed, 0 failed, 1 intentionally skipped paid live test, 0 warnings; ruff clean. These ran in a local replica of the CI job, because GitHub CI has not run the updated workflow yet.
+- **Live runs:** two live investigations ran; **neither ended complete**.
+  - Live run 2 demonstrated correct money handling and recovery from a truncated final output.
+  - The latest completion semantics were verified **offline only**.
+- **Retrieval:** lexical hashed vectors, not semantic embeddings. Guidance retrieval was **not exercised in either live run**.
+- **Limits of the checks:** the keyword, novelty, money and required-evidence checks are limited deterministic safeguards. They are not proof that every generated claim is correct.
+- **Future live tests:** rebuild the `live-investigation-test` image first (docs/OPERATIONS.md).
 
 ## Phase 1 local validation (Docker Desktop, PostgreSQL 16)
 
@@ -99,6 +108,217 @@ No threshold was tuned on the test set.
 **Affected development decisions.** Simulator run `f169744e5a724d559db801277c9877c8` on `demo-merchant-a` had 30 `demo_retail` transactions scored before the category check existed. 7 were escalated allow → review by the model. Their IDs are listed in docs/MODEL_REPORT.md, finding 5. They are preserved as stored, not deleted or rewritten.
 
 **Concurrency limitation.** Documented in docs/ARCHITECTURE.md (event-time versus commit-visible history) and carried into docs/phases/03-streaming.md as consistency requirements. There is no per-account serialization and no strict velocity enforcement. Velocity features can undercount under concurrent or late-arriving same-account traffic.
+
+## Phase 4 results (2026-11-28)
+
+**Database change.**
+- `db/Dockerfile` builds `postgres:16-bookworm` (the same local base image) plus `postgresql-16-pgvector 0.8.7`. PostgreSQL stays 16.16 and glibc 2.36 is identical.
+- The `db` container was recreated on the existing `risklens_postgres_data` volume (created 2026-11-28T05:56:09Z, unchanged).
+- A full `pg_dump` backup was taken first, in git-ignored `data/backups/`.
+- Checksums of the 24,295 transactions, outbox events and audit records and the 452 cases were identical before the image swap, after it, and after migration 004.
+
+**Retrieval.**
+- Corpus: 6 synthetic playbooks (CC0, `synthetic: true`), giving 21 chunks with `headings-v1` chunking.
+- Index: `hash:feature-hash-v1:384:headings-v1`, a deterministic lexical baseline, **not** a semantic embedding model.
+- Ingestion is repeatable (a second run adds 0 documents, chunks or embeddings), and changed content under an existing version is refused.
+- Different embedding configurations get separate indexes. Vectors of the wrong dimension are rejected by database constraints.
+- On 14 author-labeled queries: recall@3 = 1.00, recall@1 = 0.93, MRR = 0.95. **Caveat:** the queries and the corpus were written by the same author with overlapping vocabulary, which favours a lexical embedder. This is a sanity check, not evidence of retrieval quality.
+
+**What retrieval uses today:** only pgvector cosine similarity over `feature-hash-v1` vectors, which are signed hashes of words and word pairs. That is **lexical matching expressed as vectors**. No semantic embedding model and no hybrid search are used. OpenAI embeddings are configurable but have not been run.
+
+**Live-call budget (reviewed and fixed 2026-11-29).** The first version only compared tokens already spent with the limit. It did not account for the next request's possible size, it let concurrent jobs pass the same check, and it recorded 0 tokens for timeouts. It now:
+- reserves, atomically under a row lock, an upper bound before **every** live request including retries (input bytes × 1.10 + overhead + `max_completion_tokens`, which also caps reasoning tokens);
+- settles the reservation to the reported usage;
+- charges the **full** reservation for ambiguous failures (timeout, connection, 5xx, unexpected, missing usage), and 0 for definitive refusals (429, 401, 400);
+- keeps unsettled reservations from crashed workers counted. They are stored in PostgreSQL, so accounting survives restarts.
+
+Migration `005_live_budget.sql` adds the ledger. Five focused tests cover:
+- the reservation as an upper bound, with settlement to actual usage;
+- refusal before sending when the bound would exceed the budget;
+- retries and ambiguous/definitive charging;
+- 8 concurrent reservations against a 1,000-token budget (exactly 3 succeed);
+- unsettled reservations surviving a worker restart, with `settle-stale` charging and never freeing.
+
+Measured reservations for one five-request investigation (computed from a stored run's checkpoint): 7,594 / 10,316 / 18,343 / 21,948 / 24,999 tokens. **A 60,000-token budget covers about one investigation.** The earlier "3–4 investigations, about $0.10" estimate was wrong and is corrected in docs/OPERATIONS.md: maximum spend ≤ budget × max(input, output price per token).
+
+**pgvector versions now match.** Local Compose builds `postgres:16-bookworm` + `postgresql-16-pgvector 0.8.7`. CI now uses `pgvector/pgvector:0.8.7-pg16-bookworm`, which was checked to contain PostgreSQL 16.16 and pgvector 0.8.7, the same as local. The PostgreSQL data volume and the pre-change backup are unchanged.
+
+**Full regression suite (2026-11-29, before the live-test fixes).** Phases 1–4 with real PostgreSQL + pgvector, Kafka and Redis; ruff clean in both runs; **147 passed, 0 failed, 1 skipped, 0 warnings** in each:
+1. **Local replica of the GitHub Actions job:** the CI images and settings for PostgreSQL (pgvector 0.8.7), Redis 8.2.3 and Kafka 4.1.1, all on `localhost` in one network namespace. Fresh databases, no `.env` files, `INVESTIGATION_PROVIDER=fake`. 189 s.
+2. **Local Compose stack:** the dev PostgreSQL container's `risklens_test` database, Compose Kafka and Redis. 194 s.
+
+The single skip is `test_live_openai_investigation_on_synthetic_case`, which is intentionally disabled unless `RUN_LIVE_OPENAI_TESTS=1` (paid). The earlier Starlette/HTTPX test-client deprecation warning is gone: Starlette now uses the `httpx2` package that the Phase 4 dependencies install.
+
+The suite covers:
+- agent-selected tool sequence and termination;
+- decision-time vs retrieved-now evidence;
+- idempotent start under concurrency;
+- cross-merchant and out-of-scope access, in the API and inside tools;
+- injected instructions in retrieved text;
+- invalid arguments and references; malformed output;
+- timeouts and rate limits; retry exhaustion;
+- round, token, time and tool-call budgets, and the live budget;
+- worker crash and resume from checkpoint; lease fencing; concurrent claims; the attempt limit;
+- scoring continuing during provider failure;
+- bounded, idempotent case questions.
+
+These show the mechanics and safeguards work. **They are not evidence of real model quality.**
+
+**GitHub CI has not run** the updated workflow; only the local replica above has.
+
+**Development database:** migrations 004 and 005 applied. Checksums of the 24,295 transactions, outbox events and non-investigation audit records, and of the 452 cases, are identical to the pre-Phase-4 snapshot. The live budget ledger is at 0 charged and 0 reserved.
+
+**End to end** (Compose API and worker, development database):
+- With the default `INVESTIGATION_PROVIDER=disabled`: 202 queued, a repeat returned 200 with the same job, and the job failed `PROVIDER_DISABLED` with instructions.
+- With `INVESTIGATION_PROVIDER=fake` on a model-scored replay case: completed in 5 rounds, with 4 tool calls and 3 validated references.
+
+**Live investigation (2026-11-29): one run, result `incomplete / INVALID_FINAL_OUTPUT`.**
+
+Setup:
+- Model `gpt-5.4-mini-2026-03-17` through `docker compose --profile live-test run --rm live-investigation-test`.
+- Synthetic case in `risklens_test`: a USD 1,000.00 `travel` transaction (rule review), with three prior USD 25.00–25.02 `retail` transactions; rules-only, so no model score and no decision-time features.
+- `.env.openai` is git-ignored and untracked, with mode 600. Contents were not displayed, and the API container does not hold the key.
+
+Usage:
+
+| Measure | Value |
+|---|---|
+| Rounds | 6 |
+| Provider calls | 6, no retries |
+| Tool calls | 3: `get_transaction_evidence`, `inspect_fraud_patterns`, `get_account_history`, all successful; the model did not use `retrieve_guidance` |
+| Repairs | 2 |
+| Tokens (reported by the API) | 18,641 input + 3,743 output = **22,384**; 0 reasoning tokens reported |
+| Estimated cost | **$0.0308** at the configured $0.75 / $4.50 per 1M input/output tokens (an estimate, not a bill) |
+| Elapsed | 16.5 s (agent), 17.8 s for the test |
+| Budget | test-database ledger 0 reserved / 22,384 charged; **37,616 of 60,000 remaining**; development-database ledger untouched (0/0) |
+
+Per-call reservations were 7,594–25,115 tokens and every call was settled. The full report, with synthetic data only, is saved in the git-ignored `artifacts/live-runs/2026-11-29-gpt-5.4-mini-investigation.json`.
+
+**Why it was incomplete.** All three `submit_findings` attempts used exactly the 1,200-token per-call output cap and were cut off mid-JSON ("Unterminated string" at about 3.3–3.7k characters). The repair feedback reported only the JSON error, not that the output had hit a length limit, so the model resubmitted at the same length. After two repairs the run ended incomplete, as designed.
+
+**Claim review of the rejected draft** (never accepted):
+- Two numeric claims were **wrong by 100×**. "USD 100,000" was actually USD 1,000.00 (`amount_minor` 100000), and "around USD 2,500 each" was actually USD 25.00–25.02. The model read minor units as dollars.
+- "Exceeding the review threshold" is imprecise: the rule is "at or above", and the threshold value is not in the evidence.
+- Supported claims: no model score or decision-time features; the amount is far above the 30-day median (ratio correct); travel is new for the account; the amount threshold is the only rule triggered; decision-time vs retrieved-now labeling; legitimate explanations and recommended checks.
+- Every cited evidence ID existed. That shows reference validation does not catch misread values.
+
+**The live run did not exercise retrieval.** The model never called `retrieve_guidance`, so no playbook text was retrieved or used.
+
+**Live-test fixes applied offline (2026-11-29).** No paid calls were made, and the failed run's report and ledger usage (22,384 charged in `risklens_test`) are preserved. Versions bumped: `tools-v2`, `investigation-prompt-v2`, `react-agent-v2`. New jobs get new dedup keys; old job records are unchanged.
+1. **Money.** `amount_minor` stays authoritative.
+   - Every monetary value in tool output (transaction amounts, history rows, history totals per currency, the exact median, rule thresholds) now also has `amount_major` and `currency`.
+   - `amount_major` is computed with Decimal and the ISO 4217 number of decimal places (USD 2, JPY 0, KWD 3, …); no floats are used. Unknown currencies get no major value and a note.
+   - History totals are grouped by currency; they used to be summed across currencies.
+   - The prompt tells the model to write `amount_major` with the currency code and never present `amount_minor` as a major-unit amount.
+   - Regression tests: 100000 USD → `"1000.00"`, 2500 → `"25.00"`, plus JPY, KWD, half-minor-unit medians, unknown currency and float rejection.
+2. **Truncation.**
+   - A provider-reported `finish_reason = "length"` is now detected separately (`OUTPUT_TRUNCATED`) from ordinary invalid JSON (`INVALID_FINAL_OUTPUT`).
+   - The repair message states the 1,200-token limit and asks for a compact result (summary ≤ 600 characters, ≤ 3 items per list, every required field kept). The 1,200-token cap is unchanged.
+   - Scripted tests cover truncation then a successful repair, repeated truncation ending incomplete, and invalid JSON not being misreported as truncation.
+3. **Evidence accuracy.**
+   - Decision evidence and pattern indicators describe amount rules as "at or above" their threshold.
+   - Final submissions are rejected (`UNSUPPORTED_MONEY_AMOUNTS` after repairs) when any money mention in the text does not equal an `amount_major` value returned by a tool.
+   - A fixture built from the failed live draft confirms that "USD 100,000" and "USD 2,500" are flagged, while "USD 1000.00" and "USD 25.00" pass.
+   - Limitation: this checks money amounts only. It does not establish that other statements are correct; a false statement without money passes, which a test documents.
+4. **Guidance is optional** under the current design; the model chooses its tools. Validation records `guidance_retrieved`, with a note when none was retrieved. A submission that mentions playbooks or guidance without retrieved document evidence is rejected (`UNRETRIEVED_GUIDANCE_CLAIM`).
+
+**Verification after the fixes:**
+- Targeted tests (money, providers, RAG, investigation): 66 passed, 1 skipped.
+- Full regression suite in the local CI replica (PostgreSQL 16.16 + pgvector 0.8.7, Kafka 4.1.1, Redis 8.2.3, fresh databases): **ruff clean; 167 passed, 0 failed, 1 skipped (the paid live test), 0 warnings**.
+
+**Proposed second-run budget.** Not applied; your decision. Measured on the new code with an in-memory recorder (no ledger writes), a complete fake-provider investigation using all four tools reserves 8,169 / 10,846 / 12,990 / 16,937 / 19,988 tokens per request. Applying the same reservation formula to the live run's observed sizes:
+
+| Path | Requests | Estimated peak need (charged so far + next reservation) |
+|---|---|---|
+| Compact submission accepted first time | 5 | about 30,000 |
+| One truncation repair | 6 | about 41,000 |
+| Maximum repairs (2) | 7 | about 54,000 |
+
+- With the current **37,616 remaining**, only the first path fits. A truncation repair would be refused safely (`LIVE_TOKEN_BUDGET_EXHAUSTED`) before its request was sent.
+- **Recommendation:** raise `INVESTIGATION_LIVE_TOKEN_BUDGET` from 60,000 to **85,000**, which leaves 62,616 remaining and covers the maximum-repair path with about 8,000 tokens of margin.
+- Maximum additional spend is 62,616 tokens × $4.50 per 1M (the higher price) ≈ **$0.28**. A completed run should use roughly 15,000–25,000 tokens (≈ $0.02–0.04; the first run used 22,384 tokens, ≈ $0.031).
+- These are estimates: live message sizes depend on the model's wording.
+
+**Second live investigation (2026-11-29, after the fixes): `incomplete / MODEL_REPORTED_INSUFFICIENT_EVIDENCE`.**
+
+Run: one authorized run of `live-investigation-test`, with the cumulative budget raised to 85,000 and the earlier 22,384-token charge preserved. The image was rebuilt first and checked to contain `tools-v2`, `investigation-prompt-v2` and `react-agent-v2`. Same synthetic case shape as run 1 (a USD 1000.00 `travel` review, three prior USD `retail` transactions).
+
+| Measure | Value |
+|---|---|
+| Model | `gpt-5.4-mini-2026-03-17` |
+| Rounds | 5 |
+| Tool calls | 3 (transaction evidence, fraud patterns, account history) |
+| Guidance retrieved | **No** (`guidance_retrieved: false`, and no playbook claims in the text) |
+| Truncation / repair | **Yes**: the first submission stopped at the 1,200-token cap (`OUTPUT_TRUNCATED`); the length-specific repair produced a compact submission (914 output tokens) that was accepted |
+| Tokens (reported) | 14,213 input + 2,254 output = **16,467**; 0 reasoning tokens |
+| Estimated cost | **$0.0208** at $0.75 / $4.50 per 1M (an estimate, not a bill) |
+| Elapsed | 10.5 s (agent), 11.6 s for the test |
+| Ledger (`risklens_test`) | 38,851 charged (22,384 + 16,467), 0 reserved, **46,149 of 85,000 remaining**; the peak need was 32,216 |
+
+Validation passed: schema, case ID, 7 references returned by tools, 1 money mention matching evidence, decision evidence retrieved. The report is saved in `artifacts/live-runs/2026-11-29-run2-gpt-5.4-mini-investigation.json` (git-ignored, synthetic data only).
+
+**Claim review against the evidence data** (not just citation IDs):
+- **Correct:**
+  - "USD 1000.00 travel purchase" (100000 minor units).
+  - "met the review threshold", which matches the "at or above" rule: the amount equals the USD 1000.00 threshold.
+  - "far above the 30-day median" (USD 1000.00 vs USD 25.01).
+  - "travel is a new category in the retrieved history".
+  - The model was unavailable (`MODEL_NOT_CONFIGURED`) and decision-time features were not recorded.
+  - The review was threshold-based.
+  - Missing information and limitations; historical amounts were not misattributed.
+- **Minor overreach:** "planned travel can be a large **first-time** spend". Only 30 days of history were checked.
+- No claim of guidance retrieval.
+
+**Why it was incomplete.** The model chose `outcome: "insufficient_evidence"` because the evidence was "not enough to conclude fraud". The prompt and schema do not distinguish "the investigation could not gather the available evidence" (insufficient evidence) from "the gathered evidence does not establish fraud", which is a normal complete result for analyst review.
+
+No further paid call was made.
+
+**Outcome-semantics fix (applied offline, 2026-11-29; not yet run live).** Versions bumped: `investigation-prompt-v3`, `react-agent-v3`, `tools-v3`, plus a new result schema `investigation-result-v2`. Existing job records and both live-run reports are preserved, and the ledger is unchanged (38,851 charged in `risklens_test`).
+
+- **Completion means workflow completion, not fraud certainty.**
+  - `complete` means the required evidence was retrieved and summarized, with limitations and unresolved questions recorded.
+  - `insufficient_evidence` means required evidence was unavailable or unusable.
+  - Conflicts go in a new optional `conflicting_evidence` list (each item cites at least two evidence IDs) and are compatible with completion.
+  - No fraud verdict is ever required.
+- **Required evidence per request is checked in application code** against the evidence IDs the tools returned:
+
+  | Request | Required evidence |
+  |---|---|
+  | Investigation | decision, request, history |
+  | `explain_decision` | decision, request |
+  | `account_activity` | decision, request, history |
+  | `pattern_check` | decision, request, patterns |
+  | `guidance` | decision, request, guidance |
+
+  - Guidance stays optional except for the guidance intent.
+  - A `complete` claim without the required evidence is rejected and repaired, then ends `REQUIRED_EVIDENCE_MISSING`.
+  - An `insufficient_evidence` claim while the required evidence is present is rejected with the definition, then ends `MODEL_REPORTED_INSUFFICIENT_EVIDENCE`.
+- **History wording.**
+  - The indicators were renamed `category_not_seen_in_window` and `amount_far_above_window_median`, each with a scope note saying activity before the 30-day window is unknown.
+  - Legitimate explanations are phrased as possibilities ("Possibly …", "may").
+  - "First-time", "first-ever", "never before" and "new to the account" wording is rejected (`UNSUPPORTED_NOVELTY_CLAIM`).
+- **Guidance-claim check narrowed.** A sentence stating that guidance was *not* retrieved or was unavailable is allowed, and `missing_information` and `limitations` are exempt. Only positive references without retrieved documents are rejected. A new test found that the earlier check rejected an honest "Guidance could not be retrieved" answer.
+- **New offline tests**, all scripted-provider:
+  - evidence gathered with fraud uncertain → complete;
+  - insufficiency claimed while evidence is present → corrected to complete, or incomplete if the model insists;
+  - required guidance unavailable (an index that was never ingested) → incomplete `INSUFFICIENT_EVIDENCE`, naming the tool that reported the error;
+  - conflicting evidence summarized → complete;
+  - completion claimed without required evidence → `REQUIRED_EVIDENCE_MISSING`;
+  - a novelty claim beyond the window → rejected, then accepted when scoped;
+  - window-scoped indicators with possibility-phrased explanations;
+  - an honest statement that no guidance was retrieved → allowed.
+- **Verification:**
+  - Focused tests (money, providers, RAG, investigation): 73 passed, 1 skipped.
+  - Full regression suite in the local CI replica (PostgreSQL 16.16 + pgvector 0.8.7, Kafka 4.1.1, Redis 8.2.3, fresh databases): **ruff clean; 174 passed, 0 failed, 1 skipped (the paid live test), 0 warnings**.
+
+**Phase 4 limitations**
+- Two live runs, one model, one synthetic case shape; **neither was marked complete**. Run 1 was truncated and misread minor units. Run 2 had correct money and threshold wording and recovered from truncation, but ended incomplete because the outcome definition was ambiguous. The outcome-semantics fix has been tested offline only. Retrieval has not been exercised live. Real answer quality is not established.
+- Required-evidence, money, novelty and guidance checks are deterministic safeguards. They do not establish that claims are correct in general.
+- Retrieval is lexical; the 14-query check is small and self-authored.
+- Pattern indicators use demonstration thresholds.
+- The investigation dedup key is per case and agent/prompt version, so rerunning with a different model needs a version change or deliberate job deletion.
+- Questions run the same bounded agent with an intent-restricted toolset; there is no conversational memory between questions.
+- Budget reservations are conservative upper bounds (several times actual usage for large inputs), so a small budget can refuse a request that would actually have fit.
 
 ## Phase 3 results (2026-11-28)
 
@@ -262,4 +482,4 @@ No LangGraph agent, RAG index, React dashboard, telemetry stack or AWS deploymen
 
 ## Next action
 
-Review Phase 3: ARCHITECTURE.md (Asynchronous processing, Consistency choices), the fallback reasons in API.md, and the measured Redis-source fallback rate. Streaming services can stay running or be stopped with `docker compose --profile streaming stop publisher case-consumer feature-worker kafka redis`. Phase 4 has not started.
+Review the outcome-semantics fix. Any further live run needs your explicit authorization (46,149 of the 85,000-token budget remain) and a rebuild of the `live-investigation-test` image first, so it contains the v3 code. Phase 5 has not started.

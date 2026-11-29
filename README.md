@@ -1,6 +1,6 @@
 # RiskLens
 
-RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–3 are implemented as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
+RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–4 are implemented as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
 
 ## Status
 
@@ -9,7 +9,8 @@ RiskLens is a fraud decision and investigation platform for risk analysts. Phase
 | 1. Transaction API, rules, persistence, idempotency, outbox | Complete, verified with the PostgreSQL integration suite and the simulator |
 | 2. Data contract, models, API scoring | Complete. Training, evaluation, versioning and API scoring work. Isolation Forest stays in shadow mode |
 | 3. Kafka outbox publishing, review cases, Redis features | Implemented and verified against real Kafka, Redis and PostgreSQL. Redis features run in shadow mode; PostgreSQL stays the serving feature source |
-| 4–8 | Specifications only; not started |
+| 4. Investigation agent, RAG, case APIs | Implemented and verified offline (full suite with fake providers against real PostgreSQL/pgvector, Kafka and Redis). Two opt-in live runs; neither ended complete (see below). Live calls are disabled by default |
+| 5–8 | Specifications only; not started |
 
 Current verified results, limitations and reproduction commands: docs/STATUS.md. Model results: docs/MODEL_REPORT.md. Data provenance: docs/DATA_CARD.md.
 
@@ -38,11 +39,28 @@ Phase 3:
 - Redis feature store and worker implementing the same feature contract from prior account events. Atomic deduplication, an explicit late-event and retention policy, applied watermarks, and an automatic rebuild from PostgreSQL after data loss.
 - Configurable feature source (`FEATURE_SOURCE=postgres|redis`) and Redis shadow mode, with explicit stale/missing-feature fallback to rule-only decisions.
 
-Runtime model providers: models are trained and served locally with XGBoost 3.4.1 (CPU build) and scikit-learn 1.9.1. No external model API is called in Phases 1–2.
+Phase 4:
+- One LangGraph ReAct-style investigation agent. The model picks a read-only tool, observes the result, then calls another tool or submits a structured result. Rounds, tool calls, input/output tokens, elapsed time and retries are bounded. Checkpoints are stored in PostgreSQL, jobs are deduplicated, and workers resume after a restart.
+- Four tenant-scoped read-only tools: transaction evidence (decision-time snapshot), account history (retrieved now), fraud-pattern indicators, and playbook retrieval.
+- Retrieval over a small, clearly synthetic playbook corpus in PostgreSQL + pgvector, with versioned documents, chunks and indexes. Today it uses deterministic hashed word vectors, i.e. lexical matching, not a semantic embedding model.
+- Validated results: schema checks and checks that every cited evidence ID was returned by a tool. Incomplete and failed runs record actionable reasons.
+- Merchant-scoped case APIs: list and read cases, start an investigation (idempotent), read its result, and ask bounded case questions.
+- Providers: OpenAI (backend-only credentials, disabled by default) and a deterministic fake provider for offline tests. Fake-provider results say nothing about real model quality.
+
+**Phase 4 verification status** (details in docs/STATUS.md):
+- **Full regression suite:** 174 passed, 1 skipped, 0 warnings, ruff clean. The skip is the intentionally disabled paid live test.
+- **Two live investigations ran** (`gpt-5.4-mini-2026-03-17`, synthetic case); **neither ended complete**. Run 1 was truncated. Run 2 ended `MODEL_REPORTED_INSUFFICIENT_EVIDENCE`.
+- **Demonstrated live:** money handling (USD 1000.00 from 100000 minor units) and recovery from a truncated final output.
+- **Verified offline only:** the latest completion semantics, i.e. application-checked required evidence and "complete ≠ fraud verdict".
+- **Retrieval:** lexical hashed vectors, not semantic embeddings. Guidance retrieval was **not** exercised in either live run.
+- **Limits of the checks:** the deterministic keyword, money, novelty and required-evidence checks are limited safeguards. They are not proof that every generated claim is correct; analyst review is required.
+- **Future live tests:** rebuild the live-test image first (`docker compose --profile live-test build live-investigation-test`), because `docker compose run` reuses an existing image with older code.
+
+Runtime model providers: models are trained and served locally with XGBoost 3.4.1 (CPU build) and scikit-learn 1.9.1. No external model API is called in Phases 1–3. Phase 4 can call the OpenAI API only when explicitly enabled (see docs/OPERATIONS.md); it is off by default.
 
 ## Planned
 
-An OpenAI-backed LangGraph investigation agent, RAG, React dashboard, evaluation, monitoring, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
+React dashboard, evaluation, monitoring, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
 
 ## Start locally
 
@@ -139,6 +157,17 @@ docker compose --profile streaming stop publisher case-consumer feature-worker k
 ```
 
 Redis shadow mode (decisions still use PostgreSQL features): `FEATURE_SHADOW_SOURCE=redis docker compose up -d --wait api`. The Redis feature source (`FEATURE_SOURCE=redis`) is implemented but not recommended yet. See docs/STATUS.md for the measured fallback rate, and docs/OPERATIONS.md for recovery.
+
+## Investigations (Phase 4)
+
+```sh
+docker compose build db && docker compose up -d --wait db              # adds pgvector; keeps the data volume
+docker compose run --rm api python -m app.database                      # migration 004
+docker compose run --rm --no-deps api python -m investigation.rag ingest
+INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d investigation-worker
+```
+
+Then `POST /v1/cases/{case_id}/investigations` and poll `GET /v1/cases/{case_id}/investigations/{job_id}` (docs/API.md). With the default `INVESTIGATION_PROVIDER=disabled`, jobs fail with `PROVIDER_DISABLED`.
 
 ## Configuration
 

@@ -79,6 +79,77 @@ Check `docker compose --profile streaming logs publisher case-consumer feature-w
 
 Never delete individual feature keys by hand: rebuild detection relies on the `initialized` marker disappearing together with the data. To return to PostgreSQL features: `FEATURE_SOURCE=postgres docker compose up -d --wait api`.
 
+## Investigations (Phase 4)
+
+```sh
+docker compose build db && docker compose up -d --wait db             # PostgreSQL 16 + pgvector, same volume
+docker compose run --rm api python -m app.database                     # migration 004
+docker compose run --rm --no-deps api python -m investigation.rag ingest
+INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d investigation-worker
+docker compose --profile investigation logs --tail=50 investigation-worker
+docker compose --profile investigation stop investigation-worker
+```
+
+- **Database image.** `db/Dockerfile` adds only `postgresql-16-pgvector` to the same `postgres:16-bookworm` base, so the PostgreSQL version (16.16) and glibc collations match the existing `postgres_data` volume. Before switching, back up with `docker compose exec -T db pg_dump -U risklens -d risklens -Fc > data/backups/<name>.dump` (`data/` is git-ignored).
+- **Ingestion.** Repeatable: a rerun adds nothing. Changing a document's text requires a new `version` in its front matter; otherwise ingestion refuses it.
+- **What retrieval uses today.** Only pgvector cosine similarity over `feature-hash-v1` vectors. These are signed hashes of the query's and chunk's words and word pairs, so retrieval is **lexical matching expressed as vectors**. No semantic embedding model and no hybrid keyword + embedding search is used. OpenAI embeddings are supported by configuration but have not been run.
+- **Retrieval index.** A different `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL` or `EMBEDDING_DIMENSIONS` creates a separate index; ingest again for it. Retrieval never mixes indexes.
+- **Worker restart.** Jobs are leased. If a worker dies, its job is claimed again after `INVESTIGATION_LEASE_SECONDS` and resumes from its last LangGraph checkpoint. A job claimed more than `INVESTIGATION_MAX_ATTEMPTS` times fails with `ATTEMPTS_EXHAUSTED`. To retry a failed or incomplete job, start a new investigation version, or delete the job row deliberately.
+- **`PROVIDER_DISABLED`.** The worker has no provider. Set `INVESTIGATION_PROVIDER=fake` (offline) or `openai`, then recreate the worker.
+- **`PROVIDER_*_RETRIES_EXHAUSTED`.** The provider timed out, was rate-limited or was unavailable for every bounded retry. Transaction scoring is unaffected. Check provider status and quotas.
+- **`LIVE_TOKEN_BUDGET_EXHAUSTED`.** The next request's upper bound would exceed `INVESTIGATION_LIVE_TOKEN_BUDGET` (rules below). The job result shows `limit`, `charged`, `reserved` and `requested`. Raise the budget deliberately.
+
+### Live-call budget rules (`investigation/budget.py`)
+
+- **Before every live request, including each retry,** the worker reserves an upper bound: UTF-8 bytes of the messages and tool definitions × 1.10, + 8 per message + 256, + `max_completion_tokens`.
+  - No token is shorter than one byte, so this bound covers the input.
+  - `max_completion_tokens` caps visible output **and** reasoning tokens.
+- **Reservations are atomic.** They are taken under a row lock on `live_token_budget`, so concurrent jobs and workers cannot spend the same budget.
+- **After the request, the reservation is replaced by a charge:**
+
+  | Outcome | Charge |
+  |---|---|
+  | Success with reported usage | input + output tokens (output includes reasoning) |
+  | `rate_limited`, `auth`, `bad_request` | 0 (the provider refused the request) |
+  | Timeouts, connection errors, 5xx, unexpected errors, success without usage | the full reservation (the request may have been processed and billed) |
+
+- **Worker restarts.** The ledger is in PostgreSQL. A reservation left by a crashed worker stays counted (`settled = false`). `python -m investigation.budget settle-stale` turns old ones into charges and never frees budget.
+- Check the state with `docker compose run --rm --no-deps api python -m investigation.budget status`.
+
+Measured reservations for one five-request investigation (from a stored fake-provider run with the default limits): 7,594, 10,316, 18,343, 21,948 and 24,999 tokens. Actual usage is lower (the input sent was 68.8 KB of JSON). A 60,000-token budget therefore covers **about one investigation**, not several. The peak need is about 40,000 (tokens already charged plus the final reservation), and the worst case if every call ended ambiguously is 83,200, so the budget stops the run first.
+
+**Maximum spend for a budget B** is at most B × max(input price, output price) per token, because the budget caps the tokens that can be charged. For B = 60,000 and a model priced at $1 / $5 per 1M input / output tokens, the cap is $0.30; a typical completed run would use roughly 20,000–26,000 tokens (about $0.03–0.06 at those prices). Use the actual prices of the model you choose.
+
+### Live investigation test (opt-in, paid; not run yet)
+
+The only components that read `.env.openai` are the investigation worker and the one-off `live-investigation-test` runner. The API service never receives the key, and the runner refuses to start if the file is missing.
+
+```sh
+# 1. Create the git-ignored credentials file (do not paste the key into a shared terminal log):
+cat > .env.openai <<'CONF'
+OPENAI_API_KEY=<your key>
+OPENAI_MODEL=<model ID>
+OPENAI_LIVE_ENABLED=true
+INVESTIGATION_LIVE_TOKEN_BUDGET=60000
+OPENAI_INPUT_USD_PER_MTOK=<input price>
+OPENAI_OUTPUT_USD_PER_MTOK=<output price>
+CONF
+chmod 600 .env.openai
+# 2. Rebuild the runner image first. `docker compose run` reuses an existing image, which
+#    would run older agent/prompt/tool code. Verify the versions it will use:
+docker compose --profile live-test build live-investigation-test
+docker run --rm --entrypoint python risklens-live-investigation-test -c "from investigation.versions import AGENT_VERSION; from investigation.prompts import PROMPT_VERSION; from investigation.tools import TOOL_SCHEMA_VERSION; print(AGENT_VERSION, PROMPT_VERSION, TOOL_SCHEMA_VERSION)"
+# 3. Run exactly one investigation on a synthetic case in the risklens_test database:
+docker compose --profile live-test run --rm live-investigation-test
+# 4. Inspect the ledger the live test charged (it runs in the risklens_test database):
+docker compose exec -T db psql -U risklens -d risklens_test -c "SELECT reserved_tokens, charged_tokens FROM live_token_budget"
+```
+
+The test passes when the run ends `completed` or `incomplete` with live usage recorded. A pass shows the live loop and validation work, not answer quality. With reasoning models, 1,200 output tokens per call may be too few. Raising `INVESTIGATION_MAX_OUTPUT_TOKENS_PER_CALL` raises every reservation by the same amount.
+
+
+**Credentials.** `OPENAI_API_KEY` goes only in the git-ignored `.env.openai`, which only the investigation worker loads. The API container never receives it. Settings store it as a secret value that is never printed. LangSmith tracing is pinned off (`LANGSMITH_TRACING=false`).
+
 ## Docker is very slow or services turn unhealthy
 
 Check `docker stats --no-stream`. All Compose projects share one Docker Desktop VM (here 15 CPUs and 8 GB). During Phase 3 verification, unrelated containers in other projects used most of the CPU and memory. Docker commands took minutes, and one PostgreSQL backend was terminated by signal 13, which triggered automatic crash recovery (no data lost; verified by checksums). Stop unrelated projects, or give Docker Desktop more resources, before measuring.
