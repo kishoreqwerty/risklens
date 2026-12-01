@@ -28,6 +28,12 @@ services:
       # Phase 3 feature sources. Defaults keep Phase 2 behavior (PostgreSQL, no shadow).
       FEATURE_SOURCE: ${FEATURE_SOURCE:-postgres}
       FEATURE_SHADOW_SOURCE: ${FEATURE_SHADOW_SOURCE:-}
+      # Prometheus metrics listener (Phase 6). Empty (default) means no listener; the monitoring
+      # profile expects 9100. Reachable only on the Compose network, never published to the host.
+      METRICS_PORT: ${METRICS_PORT:-}
+      # Optional tracing (Phase 6): empty (default) is off; "otlp" exports to Jaeger (monitoring profile).
+      RISKLENS_TRACING: ${RISKLENS_TRACING:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-6}
     volumes:
@@ -104,6 +110,10 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
       KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-6}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      METRICS_PORT: ${METRICS_PORT:-}
+      # Optional tracing (Phase 6): empty (default) is off; "otlp" exports to Jaeger (monitoring profile).
+      RISKLENS_TRACING: ${RISKLENS_TRACING:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
     depends_on:
       db: {condition: service_healthy}
       kafka: {condition: service_healthy}
@@ -143,6 +153,10 @@ services:
       # disabled (default) | fake (offline, deterministic) | openai (needs .env.openai settings)
       INVESTIGATION_PROVIDER: ${INVESTIGATION_PROVIDER:-disabled}
       LANGSMITH_TRACING: "false"
+      METRICS_PORT: ${METRICS_PORT:-}
+      # Optional tracing (Phase 6): empty (default) is off; "otlp" exports to Jaeger (monitoring profile).
+      RISKLENS_TRACING: ${RISKLENS_TRACING:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
     depends_on:
       db: {condition: service_healthy}
     restart: unless-stopped
@@ -163,8 +177,71 @@ services:
     command:
       - python
       - -c
-      - "import os, subprocess, sys; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); sys.exit(subprocess.run(['pytest','-q','-s','-rs','tests/test_investigation.py','-k','live_openai'], env=env).returncode)"
+      - "import os, subprocess, sys; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); env.setdefault('LIVE_LEDGER_DATABASE_URL', make_conninfo(env['DATABASE_URL'], dbname='risklens_ledger')); sys.exit(subprocess.run(['pytest','-q','-s','-rs','tests/test_investigation.py','-k','live_openai'], env=env).returncode)"
     depends_on:
       db: {condition: service_healthy}
+  # Opt-in, paid evaluation runner (profile "live-test"); never started by default. Like the live test
+  # runner it is the only place besides the worker that loads .env.openai. It runs evaluation/run.py with
+  # the OpenAI provider against risklens_test; every request is reserved and charged in the live ledger
+  # (risklens_ledger) first. Rebuild it before use so it contains the current code.
+  live-evaluation:
+    build: .
+    profiles: [live-test]
+    env_file:
+      - .env
+      - path: .env.openai
+        required: true
+    environment:
+      RUN_LIVE_EVAL: "1"
+      INVESTIGATION_PROVIDER: openai
+      LANGSMITH_TRACING: "false"
+    volumes:
+      - ./artifacts/evaluation:/app/artifacts/evaluation
+    entrypoint:
+      - python
+      - -c
+      - "import os, subprocess, sys; from psycopg.conninfo import make_conninfo; env=dict(os.environ); env['TEST_DATABASE_URL']=make_conninfo(env['DATABASE_URL'], dbname='risklens_test'); env.setdefault('LIVE_LEDGER_DATABASE_URL', make_conninfo(env['DATABASE_URL'], dbname='risklens_ledger')); sys.exit(subprocess.run([sys.executable, '-m', 'evaluation.run', '--provider', 'openai', *sys.argv[1:]], env=env).returncode)"
+    command: ["--layers", "comparison", "--max-live-scenarios", "1"]
+    depends_on:
+      db: {condition: service_healthy}
+  # Optional local monitoring (profile "monitoring"); not started by default. Bound to localhost.
+  # Start RiskLens services with METRICS_PORT=9100 so Prometheus can scrape them.
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: [monitoring]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+  grafana:
+    image: grafana/grafana:13.3.2
+    profiles: [monitoring]
+    environment:
+      # Read-only local dashboards: anonymous Viewer access, no login form, no credentials to manage.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/risklens.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana/data
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: [prometheus]
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: [monitoring]
+    # In-memory trace storage; UI on localhost only. Receives OTLP over HTTP on 4318 (Compose network).
+    ports:
+      - "127.0.0.1:16686:16686"
 volumes:
   postgres_data:
+  prometheus_data:
+  grafana_data:

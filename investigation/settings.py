@@ -21,8 +21,13 @@ class InvestigationSettings(BaseSettings):
     openai_model: str | None = None
     openai_base_url: str | None = None
     openai_live_enabled: bool = False
-    # Total input + output tokens all live calls may use (checked before every call).
+    # Total input + output tokens all live calls may use (checked before every call). Cumulative over
+    # the ledger's whole history, including any historical carry-over (investigation/budget.py).
     investigation_live_token_budget: int = Field(default=0, ge=0)
+    # Separate database for paid-call accounting (e.g. dbname=risklens_ledger). Required for live
+    # providers; never the job database, never touched by test fixtures.
+    live_ledger_database_url: str | None = None
+    live_ledger_id: str = Field(default="openai-live", min_length=1, max_length=100)
     # Optional prices (USD per 1M tokens) for cost estimates; leave unset if unknown.
     openai_input_usd_per_mtok: float | None = Field(default=None, ge=0)
     openai_output_usd_per_mtok: float | None = Field(default=None, ge=0)
@@ -40,6 +45,9 @@ class InvestigationSettings(BaseSettings):
     investigation_provider_backoff_seconds: float = Field(default=1.0, ge=0, le=60)
     investigation_tool_result_max_chars: int = Field(default=8000, ge=500, le=50000)
 
+    # react (default): the model selects tools. baseline: fixed evidence, then one summary request
+    # (an evaluation strategy; its jobs carry the baseline's versions and are created only by evaluation).
+    investigation_strategy: Literal["react", "baseline"] = "react"
     investigation_worker_concurrency: int = Field(default=2, ge=1, le=16)
     investigation_lease_seconds: int = Field(default=120, ge=10, le=3600)
     investigation_max_attempts: int = Field(default=3, ge=1, le=10)

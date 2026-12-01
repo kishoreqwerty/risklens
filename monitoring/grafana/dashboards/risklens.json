@@ -1,0 +1,850 @@
+{
+  "uid": "risklens-overview",
+  "title": "RiskLens operations",
+  "tags": [
+    "risklens"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "text",
+      "title": "How to read this dashboard",
+      "id": 1,
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Synthetic data, local development system. Counters and histograms describe each process **since it started**; job, outbox and token *gauges* are read from the job database at scrape time. **Fake-provider** runs are deterministic test output: their tokens are estimates and their completions say nothing about model quality. Live usage is shown separately: *reported* provider usage, *conservative* full-reservation charges and *historical carry-over* in the live ledger. Estimated cost appears only when prices are configured. Labels never contain merchant, account, case or job IDs."
+      }
+    },
+    {
+      "type": "row",
+      "title": "Services",
+      "collapsed": false,
+      "id": 2,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Scrape targets up",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 6
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "up",
+          "legendFormat": "{{job}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "row",
+      "title": "API",
+      "collapsed": false,
+      "id": 4,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests by route",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 5,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 11
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (route, status_class) (rate(risklens_http_requests_total[5m]))",
+          "legendFormat": "{{route}} {{status_class}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Error ratio (5xx)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 6,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 11
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum(rate(risklens_http_requests_total{status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(risklens_http_requests_total[5m])), 1e-9)",
+          "legendFormat": "5xx share",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Latency p95 by route",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 11
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(risklens_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{route}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "row",
+      "title": "Decisions and feature fallbacks",
+      "collapsed": false,
+      "id": 8,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 19
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Decisions",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 9,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 20
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (decision) (rate(risklens_decisions_total[5m]))",
+          "legendFormat": "{{decision}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Model fallbacks by reason",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 10,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 20
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (model_status, fallback_reason) (rate(risklens_decisions_total{fallback_reason!=\"none\"}[15m]))",
+          "legendFormat": "{{model_status}} {{fallback_reason}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "description": "Rule-only decisions and why the model did not score (MODEL_NOT_CONFIGURED is the default rules-only setup)."
+    },
+    {
+      "type": "row",
+      "title": "Outbox and Kafka",
+      "collapsed": false,
+      "id": 11,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Pending outbox events",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 12,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 29
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_outbox_pending_events",
+          "legendFormat": "{{event_type}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Oldest pending event age",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 13,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 29
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_outbox_oldest_pending_age_seconds",
+          "legendFormat": "{{event_type}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Publication failures",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 14,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 29
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (event_type) (rate(risklens_outbox_publish_failures_total[5m]))",
+          "legendFormat": "{{event_type}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum(rate(risklens_outbox_batch_errors_total[5m]))",
+          "legendFormat": "batch errors",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_outbox_retrying_events",
+          "legendFormat": "retrying {{event_type}}",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Consumer lag",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 15,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_consumer_lag_messages",
+          "legendFormat": "{{consumer}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Consumer messages",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (consumer, result) (rate(risklens_consumer_messages_total[5m]))",
+          "legendFormat": "{{consumer}} {{result}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "row",
+      "title": "Investigations",
+      "collapsed": false,
+      "id": 17,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Queue (queued / running)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 46
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (kind, status) (risklens_investigation_jobs{status=~\"queued|running\"})",
+          "legendFormat": "{{kind}} {{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Oldest queued job age",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 46
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_investigation_queue_oldest_age_seconds",
+          "legendFormat": "{{kind}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Version mismatches",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 20,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 46
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_investigation_version_mismatch_jobs",
+          "legendFormat": "{{state}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "increase(risklens_investigation_jobs_refused_total[1h])",
+          "legendFormat": "refused by a worker (1h)",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {},
+      "description": "waiting: queued jobs requested for versions other than this API's; executed: finished jobs that ran with versions other than those requested (an outdated worker)."
+    },
+    {
+      "type": "bargauge",
+      "title": "Job outcomes by provider class",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 21,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (provider_class, status) (risklens_investigation_jobs{status=~\"completed|incomplete|failed\"})",
+          "legendFormat": "{{provider_class}} {{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Execution duration p50 / p95",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 22,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 54
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, provider_class) (rate(risklens_investigation_duration_seconds_bucket[15m])))",
+          "legendFormat": "p50 {{provider_class}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, provider_class) (rate(risklens_investigation_duration_seconds_bucket[15m])))",
+          "legendFormat": "p95 {{provider_class}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "row",
+      "title": "Provider usage, ledger and cost",
+      "collapsed": false,
+      "id": 23,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      }
+    },
+    {
+      "type": "bargauge",
+      "title": "Tokens recorded per call (job database)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 24,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 63
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "sum by (provider_class, direction, basis) (risklens_provider_tokens_recorded)",
+          "legendFormat": "{{provider_class}} {{direction}} ({{basis}})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {},
+      "description": "Fake-provider tokens are estimates (len/4). Test cleanup can remove rows; the live ledger is authoritative for paid usage."
+    },
+    {
+      "type": "bargauge",
+      "title": "Live ledger charged tokens by basis",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 25,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 63
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_live_ledger_charged_tokens",
+          "legendFormat": "{{basis}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_live_ledger_reserved_tokens",
+          "legendFormat": "reserved",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {},
+      "description": "Only a worker with a live provider exports these. reported_usage: provider-reported; conservative_charges: full reservations for ambiguous outcomes; historical_carryover: spending recorded before the ledger existed."
+    },
+    {
+      "type": "stat",
+      "title": "Live ledger remaining / limit",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 26,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 63
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_live_ledger_remaining_tokens",
+          "legendFormat": "remaining",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_live_ledger_limit_tokens",
+          "legendFormat": "limit",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_live_ledger_up",
+          "legendFormat": "ledger up",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "stat",
+      "title": "Estimated cost (live, configured prices)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 27,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 71
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_investigation_estimated_cost_usd",
+          "legendFormat": "estimated USD",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "description": "Absent unless prices are configured; an estimate, not a bill."
+    },
+    {
+      "type": "stat",
+      "title": "Database metrics readable",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "risklens-prometheus"
+      },
+      "id": 28,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 71
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "risklens-prometheus"
+          },
+          "expr": "risklens_metrics_database_up",
+          "legendFormat": "job database",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    }
+  ]
+}

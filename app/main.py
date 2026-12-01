@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
@@ -28,6 +29,9 @@ from app.scoring import ModelService
 from app.settings import Settings
 from investigation import jobs, tools
 from investigation.schemas import CaseQuestion
+from investigation.versions import execution_versions
+from observability import metrics as obs
+from observability import tracing
 
 # Version 2 adds decision.model_assessment and model_features. Version-1 events are kept as stored.
 EVENT_SCHEMA_VERSION = 2
@@ -42,6 +46,7 @@ def configure_logging():
 
 def create_app(settings: Settings | None = None):
     configure_logging()
+    tracing.configure("risklens-api")  # only when RISKLENS_TRACING is set
     settings = settings or Settings()
     rules = Rules.load(settings.rules_path)
     # Load and validate the model bundle once per process, never inside a request.
@@ -52,9 +57,31 @@ def create_app(settings: Settings | None = None):
         # Explicit migration command owns DDL. Fail startup on missing schema.
         with connect(settings) as connection:
             connection.execute("SELECT id FROM transactions LIMIT 0")
+        # Metrics listener on a separate port, only when METRICS_PORT is set (Phase 6).
+        if obs.start_server_from_env():
+            obs.register_once("database", obs.DatabaseCollector(lambda: connect(settings), execution_versions()))
         yield
 
     app = FastAPI(title="RiskLens", version="0.3.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def observe(request, call_next):
+        # Labels: method, the matched route *template* (never the concrete path or its IDs), status class.
+        started = time.perf_counter()
+        status = 500
+        method = request.method if request.method in ("GET", "POST", "PUT", "PATCH", "DELETE") else "other"
+        with tracing.span("http.request", {"http.method": method}) as current:
+            try:
+                response = await call_next(request)
+                status = response.status_code
+                return response
+            finally:
+                route = getattr(request.scope.get("route"), "path", None) or "unmatched"
+                obs.HTTP_REQUESTS.labels(method, route, obs.status_class(status)).inc()
+                obs.HTTP_DURATION.labels(method, route).observe(time.perf_counter() - started)
+                tracing.set_attributes(current, {"http.route": route, "http.status_code": status})
+                if status >= 500:
+                    tracing.fail(current, "HTTP_5XX")
 
     def merchant(x_api_key: Annotated[str | None, Header()] = None):
         if x_api_key:
@@ -179,6 +206,7 @@ def create_app(settings: Settings | None = None):
                     ),
                 )
             response.headers["Idempotency-Replayed"] = "false"
+            obs.record_decision(decision, outcome.shadow)
             return decision
         except psycopg.errors.UniqueViolation as error:
             # Leaving the connection block above has already rolled back the failed

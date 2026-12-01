@@ -1,6 +1,6 @@
 # RiskLens
 
-RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–5 are implemented as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
+RiskLens is a fraud decision and investigation platform for risk analysts. Phases 1–5 are implemented and Phase 6 is at a checkpoint (verified offline; live evaluation pending), as a **local development system**. It is not deployed anywhere, and all data and transactions are synthetic. Its metrics describe a synthetic dataset and are not real-world fraud accuracy.
 
 ## Status
 
@@ -11,7 +11,8 @@ RiskLens is a fraud decision and investigation platform for risk analysts. Phase
 | 3. Kafka outbox publishing, review cases, Redis features | Implemented and verified against real Kafka, Redis and PostgreSQL. Redis features run in shadow mode; PostgreSQL stays the serving feature source |
 | 4. Investigation agent, RAG, case APIs | Implemented and verified offline (full suite with fake providers against real PostgreSQL/pgvector, Kafka and Redis). Two opt-in live runs; neither ended complete (see below). Live calls are disabled by default |
 | 5. Analyst dashboard | Implemented and verified locally: React + TypeScript dashboard on the real API, dispositions with optimistic concurrency, audit and feedback events, Playwright journey against a real local stack. Sign-in is a local-development merchant key held in memory; analyst accounts and roles are **not** implemented |
-| 6–8 | Specifications only; not started |
+| 6. Evaluation and monitoring | Checkpoint. **Implemented and verified offline:** evaluation framework (held-out synthetic set, workflow/retrieval/answer layers, versioned checks), fixed-evidence baseline vs ReAct comparison, optional tracing, Prometheus monitoring, live-call accounting protections. **Live evidence:** one completed baseline run; ReAct stopped by the budget; no comparable live pair and no completed live ReAct investigation. Broader live evaluation pending |
+| 7–8 | Specifications only; not started |
 
 Current verified results, limitations and reproduction commands: docs/STATUS.md. Model results: docs/MODEL_REPORT.md. Data provenance: docs/DATA_CARD.md.
 
@@ -66,11 +67,16 @@ Phase 5:
 - Local-development sign-in: paste a merchant API key; it stays in browser memory only (not saved; a reload signs out). It identifies a merchant, not an individual analyst.
 - **Verification** (details in docs/STATUS.md): backend suite 189 passed, 1 skipped (paid live test), ruff clean; dashboard typecheck, lint, 35 unit/component tests and build pass; Playwright journey 3 passed against an isolated local stack with the fake provider; read-only check against the real development data at desktop and narrow widths. No paid calls were made.
 
+Phase 6 (checkpoint; details and evidence in docs/STATUS.md):
+- **Implemented and verified offline** (fake and scripted providers): held-out synthetic evaluation set and runner with workflow, retrieval and answer layers and versioned checks; a fixed evidence-plus-summary baseline compared with ReAct on the same cases; run diagnostics saved before cleanup; optional OpenTelemetry tracing with sanitized export; Prometheus metrics with optional Prometheus/Grafana/Jaeger; live-call accounting in a separate, tamper-resistant ledger database with the historical charge carried over. Fake-provider results show workflow behaviour only.
+- **Live evidence:** one authorized comparison on one synthetic scenario. The baseline completed (after two repairs); ReAct was stopped by the token budget before its fourth request. There is **no comparable live pair and no completed live ReAct investigation** (the two Phase 4 live runs also ended incomplete).
+- **Limitations:** intermittent, unexplained Redis/Kafka timing failures in the streaming tests; lexical (hashed-vector) retrieval with weak paraphrase recall on the held-out queries; traces stored in memory only (no durable trace storage); evaluation checks are deterministic proxies by one author; no analyst accounts or roles.
+
 Runtime model providers: models are trained and served locally with XGBoost 3.4.1 (CPU build) and scikit-learn 1.9.1. No external model API is called in Phases 1–3. Phase 4 can call the OpenAI API only when explicitly enabled (see docs/OPERATIONS.md); it is off by default.
 
 ## Planned
 
-Analyst accounts and role authorization, agent/model evaluation, monitoring, release hardening, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
+Analyst accounts and role authorization, a comparable live evaluation (needs a budget decision), release hardening, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
 
 ## Start locally
 
@@ -221,6 +227,27 @@ Optional, for a demo:
 - **Feedback events to Kafka:** run the streaming publisher (`docker compose --profile streaming up -d --build publisher`); until then `case.disposition_changed` events wait in the outbox.
 
 Production preview: `npm run build && npm run preview` (http://127.0.0.1:4173, same proxy).
+
+## Evaluation and monitoring (Phase 6)
+
+```sh
+./scripts/run_evaluation.sh            # held-out evaluation, fake provider, no paid calls
+./scripts/run_evaluation.sh --layers comparison,reservations   # baseline vs ReAct; live reservation sizing
+ls -t artifacts/evaluation/            # newest report: <timestamp>-fake/report.md and report.json
+./scripts/monitoring_check.sh          # isolated metrics check: own API, worker, Prometheus, Grafana
+```
+
+Optional monitoring for the running stack (metrics are off by default):
+
+```sh
+METRICS_PORT=9100 docker compose up -d --wait api
+METRICS_PORT=9100 INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build investigation-worker
+docker compose --profile monitoring up -d prometheus grafana jaeger
+```
+
+Turn metrics off again by recreating **every** service you started with `METRICS_PORT` (recreating only the API leaves the worker exporting): `docker compose --profile monitoring stop prometheus grafana jaeger`, `docker compose up -d --wait api`, `INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d investigation-worker`.
+
+Grafana: http://127.0.0.1:3000 (read-only "RiskLens operations" dashboard). Prometheus: http://127.0.0.1:9090. Details, the live-call ledger and how to turn metrics off again: docs/OPERATIONS.md. Fake-provider evaluation results show workflow behaviour only, never model quality (docs/EVALUATION.md).
 
 ## Configuration
 

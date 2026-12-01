@@ -6,8 +6,8 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from investigation.prompts import PROMPT_VERSION
-from investigation.versions import AGENT_VERSION, execution_versions
+from investigation.versions import execution_versions
+from observability import tracing
 
 TERMINAL = ("completed", "incomplete", "failed")
 # Jobs created before migration 007 have no stored requested_versions; for investigations the
@@ -43,33 +43,44 @@ def find_case(connection, merchant_id: str, case_id) -> dict | None:
                               (str(case_id), merchant_id)).fetchone()
 
 
-def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: str, question: dict | None):
-    """Insert or return the existing job for (merchant, dedup_key). Returns (job, created)."""
+def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: str, question: dict | None,
+               requested_versions: dict | None = None):
+    """Insert or return the existing job for (merchant, dedup_key). Returns (job, created).
+    requested_versions defaults to the ReAct agent's; the evaluation runner passes the baseline's.
+    With tracing on, the creating span's W3C context is stored so the worker continues the trace."""
     request = {"kind": kind, "case_id": str(case["id"]), "question": question}
     request_hash = _hash(request)
-    with connection.transaction():
-        row = connection.execute(
-            f"INSERT INTO investigation_jobs (id, merchant_id, case_id, transaction_id, kind, dedup_key, request_hash, "
-            f"question, requested_versions) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-            f"ON CONFLICT (merchant_id, dedup_key) DO NOTHING RETURNING {VIEW_COLUMNS}",
-            (str(uuid4()), merchant_id, str(case["id"]), str(case["transaction_id"]), kind, dedup_key, request_hash,
-             Jsonb(question) if question else None, Jsonb(execution_versions()))).fetchone()
-        if row is not None:
-            audit(connection, merchant_id, case["transaction_id"], f"{kind}.requested",
-                  {"job_id": str(row["id"]), "case_id": str(case["id"]), "kind": kind, "question": question})
-            return row, True
-    existing = connection.execute(
-        f"SELECT {VIEW_COLUMNS}, request_hash FROM investigation_jobs WHERE merchant_id=%s AND dedup_key=%s",
-        (merchant_id, dedup_key)).fetchone()
-    if existing["request_hash"] != request_hash:
-        raise Conflict("Idempotency key already used for a different request")
-    existing.pop("request_hash")
-    return existing, False
+    versions = requested_versions or execution_versions()
+    with tracing.span("job.create", {"job.kind": kind, "case.id": str(case["id"]),
+                                     "job.requested_agent": versions["agent_version"]}) as current:
+        carrier = tracing.inject()
+        with connection.transaction():
+            row = connection.execute(
+                f"INSERT INTO investigation_jobs (id, merchant_id, case_id, transaction_id, kind, dedup_key, request_hash, "
+                f"question, requested_versions, trace_context) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                f"ON CONFLICT (merchant_id, dedup_key) DO NOTHING RETURNING {VIEW_COLUMNS}",
+                (str(uuid4()), merchant_id, str(case["id"]), str(case["transaction_id"]), kind, dedup_key, request_hash,
+                 Jsonb(question) if question else None, Jsonb(versions), Jsonb(carrier) if carrier else None)).fetchone()
+            if row is not None:
+                audit(connection, merchant_id, case["transaction_id"], f"{kind}.requested",
+                      {"job_id": str(row["id"]), "case_id": str(case["id"]), "kind": kind, "question": question})
+                tracing.set_attributes(current, {"job.id": str(row["id"]), "job.created": True})
+                return row, True
+        existing = connection.execute(
+            f"SELECT {VIEW_COLUMNS}, request_hash FROM investigation_jobs WHERE merchant_id=%s AND dedup_key=%s",
+            (merchant_id, dedup_key)).fetchone()
+        if existing["request_hash"] != request_hash:
+            tracing.fail(current, "IDEMPOTENCY_CONFLICT")
+            raise Conflict("Idempotency key already used for a different request")
+        existing.pop("request_hash")
+        tracing.set_attributes(current, {"job.id": str(existing["id"]), "job.created": False})
+        return existing, False
 
 
-def investigation_dedup_key(case_id) -> str:
+def investigation_dedup_key(case_id, strategy: str = "react") -> str:
     # One investigation per case and agent/prompt version; a new version allows a new run.
-    return f"investigation:{case_id}:{AGENT_VERSION}:{PROMPT_VERSION}"
+    versions = execution_versions(strategy)
+    return f"investigation:{case_id}:{versions['agent_version']}:{versions['prompt_version']}"
 
 
 def get_job(connection, merchant_id: str, case_id, job_id, kind: str) -> dict | None:

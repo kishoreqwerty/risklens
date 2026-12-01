@@ -185,7 +185,14 @@ def test_publishes_v1_and_v2_events_after_acknowledgement(stack):
             "VALUES (%s,%s,%s,'transaction.decided',1,%s)",
             (legacy_event["event_id"], stack.merchants[0], legacy_decision["transaction_id"], Jsonb(legacy_event)))
     assert our_pending(stack) == 5
+    from prometheus_client import REGISTRY
+
+    published_before = REGISTRY.get_sample_value("risklens_outbox_published_total",
+                                                 {"event_type": "transaction.decided"}) or 0.0
     publish(stack)
+    # The publisher's counter moves with acknowledged events (other tests' rows may be published too).
+    assert (REGISTRY.get_sample_value("risklens_outbox_published_total", {"event_type": "transaction.decided"})
+            or 0.0) >= published_before + 5
     assert our_pending(stack) == 0
     rows = {str(r["id"]): r for r in stack.query(
         "SELECT id, schema_version, payload, kafka_partition, kafka_offset, publish_attempts, published_at "
@@ -624,3 +631,60 @@ def test_disposition_feedback_goes_to_its_own_topic(stack):
         "case.disposition_changed", "confirm_fraud", "confirmed_fraud")
     assert message.key() == partition_key(stack.merchants[0], "acct-1")
     assert our_pending(stack) == 0
+
+
+# ---- Phase 6: metrics against real Kafka (isolated topic and consumer group per test) -------------
+
+
+def sample(name, labels):
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def test_consumer_lag_metric_tracks_unread_messages(stack, monkeypatch):
+    from streaming import consumer as consumer_module
+
+    monkeypatch.setattr(consumer_module, "LAG_INTERVAL_SECONDS", 0.0)  # measure on every loop iteration
+    app = stack.make_app()
+    for _ in range(6):
+        stack.post(app)
+    publish(stack)
+    lag = {"consumer": "case_consumer"}
+    processed_before = sample("risklens_consumer_messages_total", {"consumer": "case_consumer", "result": "processed"})
+    consume(cases, stack, 2)
+    # Measured before polling the second message: 6 published, 1 consumed and committed.
+    assert sample("risklens_consumer_lag_messages", lag) == 5
+    assert sample("risklens_consumer_messages_total",
+                  {"consumer": "case_consumer", "result": "processed"}) == processed_before + 2
+    consume(cases, stack, 4)
+    # Then drain: with idle polls the loop keeps measuring after the last message.
+    stop = threading.Event()
+    cases.run(stack.streaming, stop, idle_exit_polls=3)
+    assert sample("risklens_consumer_lag_messages", lag) == 0
+
+
+def test_publication_failures_are_counted_and_retried(stack):
+    from confluent_kafka import Producer as KafkaProducer
+
+    from streaming.kafka import producer_config
+
+    app = stack.make_app()
+    for _ in range(3):
+        stack.post(app)
+    assert our_pending(stack) == 3
+    # A topic that does not exist (auto-creation is off): delivery fails within the short timeout.
+    missing = stack.streaming.model_copy(update={"kafka_topic": f"missing-{uuid4().hex[:12]}",
+                                                 "kafka_delivery_timeout_ms": 3000})
+    failed_before = sample("risklens_outbox_publish_failures_total", {"event_type": "transaction.decided"})
+    result = publisher.publish_batch(missing, KafkaProducer(producer_config(missing)))
+    assert result.published == 0 and result.failed >= 3
+    assert sample("risklens_outbox_publish_failures_total",
+                  {"event_type": "transaction.decided"}) >= failed_before + 3
+    rows = stack.query("SELECT publish_attempts, last_publish_error, published_at FROM outbox_events "
+                       "WHERE merchant_id = ANY(%s)", (stack.merchants,))
+    assert all(r["publish_attempts"] == 1 and r["last_publish_error"] and r["published_at"] is None for r in rows)
+    published_before = sample("risklens_outbox_published_total", {"event_type": "transaction.decided"})
+    publish(stack)  # the real topic: the same rows are retried and published
+    assert our_pending(stack) == 0
+    assert sample("risklens_outbox_published_total", {"event_type": "transaction.decided"}) >= published_before + 3

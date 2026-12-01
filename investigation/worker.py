@@ -18,7 +18,9 @@ import logging
 import signal
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from importlib import metadata
 from uuid import uuid4
 
@@ -28,13 +30,15 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from investigation import agent, jobs, prompts
-from investigation.budget import LiveBudget
+from investigation.budget import LedgerError, LiveBudget, database_name
 from investigation.providers import FakeProvider, OpenAIProvider
 from investigation.rag import Retriever
 from investigation.schemas import RESULT_SCHEMA_VERSION
 from investigation.settings import InvestigationSettings
-from investigation.tools import TOOL_SCHEMA_VERSION, tool_schema_sha256
-from investigation.versions import AGENT_VERSION, execution_versions
+from investigation.tools import tool_schema_sha256
+from investigation.versions import execution_versions
+from observability import metrics as obs
+from observability import tracing
 
 log = logging.getLogger("risklens.investigation")
 
@@ -65,20 +69,38 @@ def make_provider(settings):
 
 
 class Worker:
-    def __init__(self, settings, provider=None, retriever=None, worker_id=None, sleep=None):
+    def __init__(self, settings, provider=None, retriever=None, worker_id=None, sleep=None, budget=None):
         self.refused: set = set()  # jobs already reported as requested for other versions
         self.settings = settings
+        self.strategy = settings.investigation_strategy
         self.provider = provider if provider is not None else make_provider(settings)
         self.retriever = retriever if retriever is not None else Retriever(settings)
         self.worker_id = worker_id or f"{socket.gethostname()}-{uuid4().hex[:8]}"
+        # Before opening the pool: a live worker without a ledger refuses to start, leaving nothing open.
+        self.budget = budget if budget is not None else self.live_budget()
         self.pool = ConnectionPool(settings.database_url, min_size=1, max_size=4, open=True,
                                    kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
         self.checkpointer = PostgresSaver(self.pool)
         self.checkpointer.setup()
         options = {"sleep": sleep} if sleep else {}
-        self.budget = LiveBudget(self.connect, settings.investigation_live_token_budget)
         self.graph = agent.build_graph(settings, self.provider, self.retriever, self.connect, self.record_call,
-                                       self.budget, self.checkpointer, **options) if self.provider else None
+                                       self.budget, self.checkpointer, strategy=self.strategy,
+                                       **options) if self.provider else None
+
+    def live_budget(self):
+        """Ledger for paid calls. Live providers need a separate ledger database (fail closed)."""
+        if not (self.provider and self.provider.live):
+            return None
+        url = self.settings.live_ledger_database_url
+        if not url:
+            raise LedgerError("LIVE_LEDGER_DATABASE_URL is required for a live provider (the ledger database, "
+                              "e.g. dbname=risklens_ledger); refusing to start without live-call accounting")
+        timeout = self.settings.db_connect_timeout
+        budget = LiveBudget(lambda: psycopg.connect(url, row_factory=dict_row, autocommit=True, connect_timeout=timeout),
+                            self.settings.investigation_live_token_budget, ledger_id=self.settings.live_ledger_id,
+                            purpose="live", source_database=database_name(self.settings.database_url))
+        budget.ensure()
+        return budget
 
     def connect(self):
         return psycopg.connect(self.settings.database_url, row_factory=dict_row, autocommit=True,
@@ -86,12 +108,19 @@ class Worker:
                                options=f"-c statement_timeout={self.settings.db_statement_timeout_ms}")
 
     def record_call(self, job_id, **fields):
+        """Per-call metadata in the job database (all providers). For live calls the authoritative
+        accounting is the ledger database; reserved/charged here are a copy for monitoring."""
         with self.connect() as connection:
             connection.execute(
                 "INSERT INTO provider_calls (job_id, provider, model, live, outcome, request_id, input_tokens, "
-                "output_tokens, latency_ms) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "output_tokens, latency_ms, reserved_tokens, charged_tokens, reasoning_tokens, settled, finish_reason) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (job_id, fields["provider"], fields["model"], fields["live"], fields["outcome"],
-                 fields["request_id"], fields["input_tokens"], fields["output_tokens"], fields["latency_ms"]))
+                 fields["request_id"], fields["input_tokens"], fields["output_tokens"], fields["latency_ms"],
+                 fields.get("reserved_tokens"), fields.get("charged_tokens"), fields.get("reasoning_tokens"),
+                 fields.get("settled", True), fields.get("finish_reason")))
+        obs.record_provider_call(fields["provider"], fields["live"], fields["outcome"], fields["latency_ms"],
+                                 fields["input_tokens"], fields["output_tokens"])
 
     def versions(self) -> dict:
         with self.connect() as connection:
@@ -100,8 +129,8 @@ class Worker:
             except psycopg.Error:
                 corpus = []
         return {
-            "agent_version": AGENT_VERSION, "prompt_version": prompts.PROMPT_VERSION,
-            "prompt_sha256": prompts.prompt_sha256(), "tool_schema_version": TOOL_SCHEMA_VERSION,
+            **execution_versions(self.strategy), "strategy": self.strategy,
+            "prompt_sha256": prompts.baseline_prompt_sha256() if self.strategy == "baseline" else prompts.prompt_sha256(),
             "tool_schema_sha256": tool_schema_sha256(), "result_schema_version": RESULT_SCHEMA_VERSION,
             "provider": self.provider.name if self.provider else None,
             "model": self.provider.model if self.provider else None,
@@ -117,13 +146,16 @@ class Worker:
 
     def run_once(self) -> dict | None:
         """Claim and process one job. Returns the job's final row values, or None if idle."""
-        compatible = execution_versions()
+        compatible = execution_versions(self.strategy)
         with self.connect() as connection:
             job = jobs.claim(connection, self.worker_id, self.settings.investigation_lease_seconds, compatible)
             if job is None:
                 self._report_incompatible(connection, compatible)
         if job is None:
             return None
+        if job["attempts"] == 1 and job.get("created_at") is not None:
+            waited = (datetime.now(UTC) - job["created_at"]).total_seconds()
+            obs.QUEUE_WAIT.labels(obs.bounded(job["kind"], obs.JOB_KINDS)).observe(max(waited, 0))
         return self.process(job)
 
     def _report_incompatible(self, connection, compatible: dict):
@@ -134,16 +166,34 @@ class Worker:
             if len(self.refused) > 10000:
                 self.refused.clear()
             self.refused.add(row["id"])
+            obs.JOBS_REFUSED.labels("version_mismatch").inc()
             log.warning("Not running %s job %s: requested for %s, but this worker runs %s. Rebuild and recreate "
                         "the investigation worker from the same source as the API.", row["kind"], row["id"],
                         row["requested_versions"], compatible)
 
     def process(self, job: dict) -> dict:
+        """Run one claimed job inside a span whose parent is the trace context stored at creation."""
+        attributes = {"job.id": str(job["id"]), "job.kind": job["kind"], "case.id": str(job["case_id"]),
+                      "job.strategy": self.strategy, "job.attempts": job["attempts"]}
+        with tracing.span("job.execute", attributes, parent=tracing.extract(job.get("trace_context"))) as current:
+            outcome = self._process(job)
+            tracing.set_attributes(current, {"job.status": outcome["status"], "job.reason": outcome["reason"]})
+            if outcome["status"] == "failed":
+                tracing.fail(current, outcome["reason"])
+            return outcome
+
+    def _process(self, job: dict) -> dict:
+        started = time.perf_counter()
+
         def finish(status, reason, result=None, usage=None, actions=None, evidence=None):
             with self.connect() as connection:
                 if not jobs.finish(connection, job, self.worker_id, status, reason, result, usage, actions,
                                    evidence):
                     log.warning("Lost the lease on job %s; result discarded", job["id"])
+            pclass = obs.provider_class(self.provider.name, self.provider.live) if self.provider else "none"
+            kind = obs.bounded(job["kind"], obs.JOB_KINDS)
+            obs.INVESTIGATION_RUNS.labels(kind, pclass, status, obs.code(reason)).inc()
+            obs.INVESTIGATION_DURATION.labels(kind, pclass, status).observe(time.perf_counter() - started)
             return {"job_id": str(job["id"]), "status": status, "reason": reason}
 
         if job["attempts"] > self.settings.investigation_max_attempts:
@@ -161,7 +211,7 @@ class Worker:
         beat = threading.Thread(target=self._heartbeat, args=(job["id"], stop), daemon=True)
         beat.start()
         try:
-            state, resumed = agent.run(self.graph, job, self.settings)
+            state, resumed = agent.run(self.graph, job, self.settings, self.strategy)
         finally:
             stop.set()
             beat.join(5)
@@ -190,7 +240,10 @@ def main():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    tracing.configure("risklens-investigation-worker")  # only when RISKLENS_TRACING is set
     worker = Worker(settings)
+    if obs.start_server_from_env() and worker.budget is not None:
+        obs.register_once("ledger", obs.LedgerCollector(worker.budget))
     log.info("Investigation worker %s: provider=%s model=%s live=%s concurrency=%d", worker.worker_id,
              settings.investigation_provider, worker.provider.model if worker.provider else None,
              bool(worker.provider and worker.provider.live), settings.investigation_worker_concurrency)

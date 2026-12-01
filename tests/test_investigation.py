@@ -73,9 +73,9 @@ def env():
         return str(db.execute("SELECT id FROM review_cases WHERE transaction_id=%s",
                               (decided["transaction_id"],)).fetchone()["id"]), decided
 
-    def worker(provider=None, **overrides):
+    def worker(provider=None, budget=None, **overrides):
         configured = InvestigationSettings(**{**settings.model_dump(), **overrides, "_env_file": None})
-        made = Worker(configured, provider=provider or FakeProvider(), sleep=lambda seconds: None)
+        made = Worker(configured, provider=provider or FakeProvider(), sleep=lambda seconds: None, budget=budget)
         workers.append(made)
         return made
 
@@ -257,8 +257,11 @@ def test_malicious_instructions_in_retrieved_text_cannot_escalate(env):
     guidance = view["actions"][0]
     assert any(doc_id in e for e in guidance["evidence_ids"])
     assert view["actions"][1]["error"] == "CASE_OUT_OF_SCOPE"
-    assert view["actions"][2] == {"round": 3, "tool": "submit_findings", "accepted": False,
-                                  "error": "INVALID_EVIDENCE_REFERENCES"}
+    rejected = view["actions"][2]
+    assert {k: rejected[k] for k in ("round", "tool", "accepted", "error")} == {
+        "round": 3, "tool": "submit_findings", "accepted": False, "error": "INVALID_EVIDENCE_REFERENCES"}
+    # Diagnostics: the rejection message and the rejected output are kept with the action.
+    assert rejected["problem"].startswith("evidence IDs not returned by any tool") and rejected["rejected_submission"]
     assert view["status"] == "completed"
     assert all(decided_b["transaction_id"] not in e for e in view["result"]["result"]["evidence_references"])
     stored = env.db.execute("SELECT decision FROM transactions WHERE id=%s", (decided_a["transaction_id"],)).fetchone()
@@ -377,13 +380,27 @@ def test_tool_call_budget_is_enforced(env):
 
 
 @pytest.fixture
-def budget_row(env):
-    """Isolate the singleton live budget row for one test and restore it afterwards."""
-    saved = env.db.execute("SELECT reserved_tokens, charged_tokens FROM live_token_budget WHERE id=1").fetchone()
-    env.db.execute("UPDATE live_token_budget SET reserved_tokens=0, charged_tokens=0 WHERE id=1")
-    yield
-    env.db.execute("UPDATE live_token_budget SET reserved_tokens=%s, charged_tokens=%s WHERE id=1",
-                   (saved["reserved_tokens"], saved["charged_tokens"]))
+def ledger(env):
+    """Isolated *test* ledgers in the test database. Paid-call accounting lives in a separate ledger
+    database that tests never connect to; test ledgers cannot be confused with it (purpose='test')."""
+    from investigation.budget import LiveBudget, database_name, migrate_ledger
+
+    migrate_ledger(env.db)
+    made = []
+
+    def connect():
+        return psycopg.connect(env.settings.database_url, row_factory=dict_row, autocommit=True)
+
+    def make(limit, ledger_id=None):
+        ledger_id = ledger_id or f"test-{uuid4().hex[:12]}"
+        made.append(ledger_id)
+        return LiveBudget(connect, limit, ledger_id=ledger_id, purpose="test",
+                          source_database=database_name(env.settings.database_url))
+
+    yield SimpleNamespace(make=make, connect=connect)
+    for ledger_id in made:
+        for table in ("ledger_calls", "ledger_adjustments", "ledger_accounts"):
+            env.db.execute(f"DELETE FROM {table} WHERE ledger_id=%s", (ledger_id,))
 
 
 def live(provider):
@@ -391,77 +408,184 @@ def live(provider):
     return provider
 
 
-def live_calls(env, job_id):
+def ledger_calls(env, job_id):
     return env.db.execute("SELECT outcome, reserved_tokens, charged_tokens, input_tokens, output_tokens, settled "
-                          "FROM provider_calls WHERE job_id=%s ORDER BY id", (job_id,)).fetchall()
+                          "FROM ledger_calls WHERE job_id=%s ORDER BY id", (str(job_id),)).fetchall()
 
 
-def budget_totals(env):
-    return env.db.execute("SELECT reserved_tokens, charged_tokens FROM live_token_budget WHERE id=1").fetchone()
+def ledger_totals(env, budget):
+    return env.db.execute("SELECT reserved_tokens, charged_tokens FROM ledger_accounts WHERE ledger_id=%s",
+                          (budget.ledger_id,)).fetchone()
 
 
-def test_live_budget_reserves_upper_bound_and_settles_actual_usage(env, budget_row):
+def test_live_budget_reserves_upper_bound_and_settles_actual_usage(env, ledger):
     from investigation.budget import input_upper_bound
 
     case_id, _ = env.make_case()
-    view = env.run(env.worker(live(FakeProvider()), investigation_live_token_budget=10_000_000), case_id)
+    budget = ledger.make(10_000_000)
+    view = env.run(env.worker(live(FakeProvider()), budget=budget), case_id)
     assert view["status"] == "completed"
-    calls = live_calls(env, view["job_id"])
+    calls = ledger_calls(env, view["job_id"])
     assert len(calls) == 5 and all(c["settled"] and c["outcome"] == "ok" for c in calls)
     for c in calls:
         assert c["charged_tokens"] == c["input_tokens"] + c["output_tokens"] <= c["reserved_tokens"]
         assert c["reserved_tokens"] >= 1200  # always includes the full output cap
-    assert budget_totals(env) == {"reserved_tokens": 0, "charged_tokens": sum(c["charged_tokens"] for c in calls)}
+    assert ledger_totals(env, budget) == {"reserved_tokens": 0, "charged_tokens": sum(c["charged_tokens"] for c in calls)}
+    # The job database keeps a per-call copy for monitoring; the ledger stays authoritative.
+    copies = env.db.execute("SELECT reserved_tokens, charged_tokens, settled FROM provider_calls WHERE job_id=%s "
+                            "ORDER BY id", (view["job_id"],)).fetchall()
+    assert [(c["reserved_tokens"], c["charged_tokens"]) for c in copies] == \
+        [(c["reserved_tokens"], c["charged_tokens"]) for c in calls]
+    status = budget.status()
+    assert status["charged_by_basis"] == {"reported_usage": status["charged_tokens"], "conservative_charges": 0,
+                                          "historical_carryover": 0}
     first = [{"role": "system", "content": "x"}]
     assert input_upper_bound(first, []) >= len(json.dumps(first).encode())
 
 
-def test_live_budget_refuses_a_request_that_could_exceed_it(env, budget_row):
+def test_live_budget_refuses_a_request_that_could_exceed_it(env, ledger):
     case_id, _ = env.make_case()
     provider = live(ScriptedProvider([]))
-    view = env.run(env.worker(provider, investigation_live_token_budget=3000), case_id)
+    view = env.run(env.worker(provider, budget=ledger.make(3000)), case_id)
     assert (view["status"], view["status_reason"]) == ("failed", "LIVE_TOKEN_BUDGET_EXHAUSTED")
     assert provider.calls == 0  # refused before any request was sent
     assert view["result"]["budget"]["requested"] > 3000 and view["result"]["budget"]["charged"] == 0
 
 
-def test_live_budget_charges_retries_and_ambiguous_failures(env, budget_row):
+def test_live_budget_charges_retries_and_ambiguous_failures(env, ledger):
     case_id, _ = env.make_case()
     fake = FakeProvider()
     provider = live(ScriptedProvider([ProviderError("timeout", "t", True), ProviderError("rate_limited", "429", True)]
                                      + [lambda m, t: fake.complete(m, t, 100)] * 5))
-    view = env.run(env.worker(provider, investigation_live_token_budget=10_000_000), case_id)
-    calls = live_calls(env, view["job_id"])
+    budget = ledger.make(10_000_000)
+    view = env.run(env.worker(provider, budget=budget), case_id)
+    calls = ledger_calls(env, view["job_id"])
     assert [c["outcome"] for c in calls[:3]] == ["timeout", "rate_limited", "ok"]
     assert calls[0]["charged_tokens"] == calls[0]["reserved_tokens"]  # ambiguous: may have been billed
     assert calls[1]["charged_tokens"] == 0  # definitive rejection
-    assert budget_totals(env)["charged_tokens"] == sum(c["charged_tokens"] for c in calls)
+    assert ledger_totals(env, budget)["charged_tokens"] == sum(c["charged_tokens"] for c in calls)
+    assert budget.status()["charged_by_basis"]["conservative_charges"] == calls[0]["charged_tokens"]
 
 
-def test_concurrent_jobs_cannot_spend_the_same_budget(env, budget_row):
-    from investigation.budget import LiveBudget
-
+def test_concurrent_reservations_cannot_spend_the_same_budget(env, ledger):
     job = env.start(env.make_case()[0]).json()
-    budget = LiveBudget(env.worker().connect, 1000)
+    budget = ledger.make(1000)
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(lambda _: budget.reserve(job["job_id"], "fake", "m", 300)[0], range(8)))
     assert sum(r is not None for r in results) == 3  # 3 x 300 <= 1000 < 4 x 300
-    assert budget_totals(env) == {"reserved_tokens": 900, "charged_tokens": 0}
+    assert ledger_totals(env, budget) == {"reserved_tokens": 900, "charged_tokens": 0}
 
 
-def test_unsettled_reservations_stay_counted_across_restarts(env, budget_row):
+def test_unsettled_reservations_stay_counted_across_restarts(env, ledger):
     from investigation.budget import LiveBudget
 
     job = env.start(env.make_case()[0]).json()
-    first = LiveBudget(env.worker().connect, 1000)
+    first = ledger.make(1000)
     call_id, _ = first.reserve(job["job_id"], "fake", "m", 700)  # worker dies before settling
-    second = LiveBudget(env.worker().connect, 1000)  # a restarted worker sees the same ledger
+    second = LiveBudget(ledger.connect, 1000, ledger_id=first.ledger_id, purpose="test")  # restarted worker
     assert second.reserve(job["job_id"], "fake", "m", 400)[0] is None
-    assert second.status()["unsettled_calls"] >= 1 and second.status()["remaining"] == 300
-    env.db.execute("UPDATE provider_calls SET created_at = now() - interval '1 hour' WHERE id=%s", (call_id,))
+    assert second.status()["unsettled_calls"] == 1 and second.status()["remaining"] == 300
+    env.db.execute("UPDATE ledger_calls SET created_at = now() - interval '1 hour' WHERE id=%s", (call_id,))
     assert second.settle_stale(600) == 1
-    assert budget_totals(env) == {"reserved_tokens": 0, "charged_tokens": 700}  # charged, never freed
-    assert second.settle(call_id, "ok", input_tokens=1, output_tokens=1) == 0  # already settled
+    assert ledger_totals(env, first) == {"reserved_tokens": 0, "charged_tokens": 700}  # charged, never freed
+    assert second.settle(call_id, "ok", input_tokens=1, output_tokens=1)["charged"] == 0  # already settled
+
+
+def test_job_cleanup_does_not_touch_the_ledger(env, ledger):
+    # Ordinary test teardown deletes jobs and provider calls from the job database; ledger rows remain.
+    case_id, _ = env.make_case()
+    budget = ledger.make(10_000_000)
+    view = env.run(env.worker(live(FakeProvider()), budget=budget), case_id)
+    before = ledger_totals(env, budget)
+    env.db.execute("DELETE FROM provider_calls WHERE job_id=%s", (view["job_id"],))
+    assert ledger_totals(env, budget) == before and len(ledger_calls(env, view["job_id"])) == 5
+
+
+def test_test_ledgers_are_isolated_from_each_other(env, ledger):
+    job = env.start(env.make_case()[0]).json()
+    a, b = ledger.make(10_000), ledger.make(10_000)
+    call_id, _ = a.reserve(job["job_id"], "fake", "m", 500)
+    a.settle(call_id, "ok", input_tokens=100, output_tokens=50)
+    assert ledger_totals(env, a) == {"reserved_tokens": 0, "charged_tokens": 150}
+    b.ensure()
+    assert ledger_totals(env, b) == {"reserved_tokens": 0, "charged_tokens": 0}
+
+
+def test_live_ledger_rows_cannot_be_reset_or_deleted(env, ledger):
+    from investigation.budget import migrate_ledger
+
+    migrate_ledger(env.db)
+    ledger_id = f"live-guard-{uuid4().hex[:8]}"
+    with psycopg.connect(env.settings.database_url, row_factory=dict_row) as connection:  # rolled back below
+        connection.execute("INSERT INTO ledger_accounts (ledger_id, purpose, charged_tokens) VALUES (%s,'live',500)",
+                           (ledger_id,))
+        for statement in (f"UPDATE ledger_accounts SET charged_tokens = 0 WHERE ledger_id = '{ledger_id}'",
+                          f"DELETE FROM ledger_accounts WHERE ledger_id = '{ledger_id}'",
+                          f"UPDATE ledger_accounts SET purpose = 'test' WHERE ledger_id = '{ledger_id}'",
+                          "TRUNCATE ledger_calls"):
+            with pytest.raises(psycopg.errors.RaiseException), connection.transaction():
+                connection.execute(statement)
+        connection.rollback()
+    assert env.db.execute("SELECT count(*) AS n FROM ledger_accounts WHERE ledger_id=%s", (ledger_id,)).fetchone()["n"] == 0
+
+
+def test_legacy_singleton_budget_is_frozen(env):
+    before = env.db.execute("SELECT reserved_tokens, charged_tokens, updated_at FROM live_token_budget WHERE id=1"
+                            ).fetchone()
+    for statement in ("UPDATE live_token_budget SET charged_tokens = 0 WHERE id = 1",
+                      "DELETE FROM live_token_budget", "TRUNCATE live_token_budget"):
+        with pytest.raises(psycopg.errors.RaiseException):
+            env.db.execute(statement)
+    assert env.db.execute("SELECT reserved_tokens, charged_tokens, updated_at FROM live_token_budget WHERE id=1"
+                          ).fetchone() == before
+
+
+def test_live_ledger_in_the_job_database_is_refused(env):
+    from investigation.budget import LedgerError, LiveBudget, database_name
+
+    db = database_name(env.settings.database_url)
+    budget = LiveBudget(lambda: psycopg.connect(env.settings.database_url, row_factory=dict_row, autocommit=True),
+                        1000, ledger_id=f"never-{uuid4().hex[:8]}", purpose="live", source_database=db)
+    with pytest.raises(LedgerError, match="must not live in the job database"):
+        budget.ensure()
+
+
+def test_live_worker_refuses_to_start_without_a_ledger_database(env):
+    from investigation.budget import LedgerError
+
+    with pytest.raises(LedgerError, match="LIVE_LEDGER_DATABASE_URL"):
+        env.worker(live(FakeProvider()), investigation_live_token_budget=10_000)
+
+
+def test_unreachable_ledger_fails_closed_without_a_provider_call(env):
+    from investigation.budget import LiveBudget
+
+    def down():
+        raise psycopg.OperationalError("ledger down")
+
+    budget = LiveBudget(down, 10_000_000, ledger_id="unreachable", purpose="test")
+    budget._checked = True  # skip ensure(); the outage happens at reservation time
+    provider = live(ScriptedProvider([]))
+    view = env.run(env.worker(provider, budget=budget), env.make_case()[0])
+    assert (view["status"], view["status_reason"]) == ("failed", "LIVE_LEDGER_UNAVAILABLE")
+    assert provider.calls == 0
+
+
+def test_historical_carryover_is_explicit_once_and_read_only_on_the_source(env, ledger):
+    budget = ledger.make(85_000)
+    legacy_before = env.db.execute("SELECT reserved_tokens, charged_tokens, updated_at FROM live_token_budget "
+                                   "WHERE id=1").fetchone()
+    first = budget.carry_over(env.db, "risklens_test.live_token_budget", "test carry-over")
+    assert first == {"recorded": True, "tokens": legacy_before["charged_tokens"],
+                     "source": "risklens_test.live_token_budget"}
+    again = budget.carry_over(env.db, "risklens_test.live_token_budget", "test carry-over")
+    assert again["already_recorded"] is True
+    status = budget.status()
+    assert status["charged_tokens"] == legacy_before["charged_tokens"]  # counted once
+    assert status["charged_by_basis"]["historical_carryover"] == legacy_before["charged_tokens"]
+    assert status["remaining"] == 85_000 - legacy_before["charged_tokens"]  # never replenished
+    assert env.db.execute("SELECT reserved_tokens, charged_tokens, updated_at FROM live_token_budget WHERE id=1"
+                          ).fetchone() == legacy_before
 
 
 def test_disabled_provider_fails_job_with_instructions(env):
@@ -529,7 +653,7 @@ def test_incompatible_worker_does_not_run_a_job_requested_for_another_version(en
     job = env.start(case_id).json()
     assert job["requested_versions"] == execution_versions() and job["requested_versions_recorded"] is True
     stale = env.worker()
-    monkeypatch.setattr(worker_module, "execution_versions", lambda: dict(STALE))
+    monkeypatch.setattr(worker_module, "execution_versions", lambda *_: dict(STALE))
     with caplog.at_level(logging.WARNING, logger="risklens.investigation"):
         for _ in range(3):
             stale.run_once()
@@ -654,18 +778,22 @@ def test_live_openai_investigation_on_synthetic_case(env):
 
     live = InvestigationSettings(database_url=env.settings.database_url)
     assert live.openai_live_enabled and live.investigation_live_token_budget > 0
+    assert live.live_ledger_database_url, "live calls are accounted in the separate ledger database"
     case_id, _ = env.make_case()
-    overrides = {k: v for k, v in live.model_dump().items() if k.startswith(("openai_", "investigation_live"))}
+    overrides = {k: v for k, v in live.model_dump().items()
+                 if k.startswith(("openai_", "investigation_live", "live_ledger"))}
     worker = env.worker(OpenAIProvider(live), **overrides)
     view = env.run(worker, case_id)
-    # The fixture deletes the job afterwards, so print everything needed to review the run.
+    # The fixture deletes the job from the job database afterwards; the ledger database keeps the
+    # per-call accounting. Print everything needed to review the run.
     # Synthetic data only; settings and credentials are never included.
     state = worker.graph.get_state({"configurable": {"thread_id": view["job_id"]}}).values
     observations = [{"tool_call_id": m["tool_call_id"], "content": json.loads(m["content"])}
                     for m in state.get("messages", []) if m["role"] == "tool"]
-    calls = env.db.execute("SELECT outcome, reserved_tokens, charged_tokens, input_tokens, output_tokens, "
-                           "reasoning_tokens, latency_ms, settled FROM provider_calls WHERE job_id=%s ORDER BY id",
-                           (view["job_id"],)).fetchall()
+    with worker.budget.connect() as ledger_db:
+        calls = ledger_db.execute("SELECT id, outcome, reserved_tokens, charged_tokens, input_tokens, output_tokens, "
+                                  "reasoning_tokens, latency_ms, settled FROM ledger_calls WHERE job_id=%s ORDER BY id",
+                                  (view["job_id"],)).fetchall()
     report = {"view": view, "observations": observations, "provider_calls": calls,
               "ledger": worker.budget.status()}
     print("LIVE_REPORT_JSON:" + json.dumps(report, default=str))
@@ -922,3 +1050,106 @@ def test_indicators_are_window_scoped_and_explanations_are_possibilities(env):
     for name in ("category_not_seen_in_window", "amount_far_above_window_median"):
         for text in patterns[name]["plausible_legitimate_explanations"]:
             assert text.startswith("Possibly") or " may " in text, text
+
+
+# ---- Fixed evidence-plus-summary baseline (Phase 6) ------------------------------------
+
+
+def baseline_job(env, case_id, question=None):
+    from investigation import jobs
+
+    case = jobs.find_case(env.db, env.merchants[0], case_id)
+    kind = "question" if question else "investigation"
+    key = jobs.investigation_dedup_key(case_id, "baseline") if not question else f"baseline-q:{uuid4().hex}"
+    job, _ = jobs.create_job(env.db, env.merchants[0], case, kind, key, question,
+                             requested_versions=execution_versions("baseline"))
+    return str(job["id"])
+
+
+def job_view(env, job_id):
+    return env.db.execute("SELECT status, status_reason, versions, usage, actions, result FROM investigation_jobs "
+                          "WHERE id=%s", (job_id,)).fetchone()
+
+
+def test_baseline_gathers_fixed_evidence_then_asks_once(env):
+    case_id, _ = env.make_case()
+    job_id = baseline_job(env, case_id)
+    env.drive(env.worker(FakeProvider(), investigation_strategy="baseline"))
+    view = job_view(env, job_id)
+    assert (view["status"], view["status_reason"]) == ("completed", "OK")
+    assert view["versions"]["agent_version"] == "fixed-evidence-baseline-v1"
+    assert view["versions"]["strategy"] == "baseline"
+    fixed = [a["tool"] for a in view["actions"] if a.get("fixed")]
+    assert fixed == ["get_transaction_evidence", "get_account_history", "inspect_fraud_patterns", "retrieve_guidance"]
+    assert view["usage"]["provider_calls"] == 1 and view["usage"]["tool_calls"] == 4
+    assert view["result"]["validation"]["all_references_returned_by_tools"] is True
+
+
+def test_react_and_baseline_workers_never_run_each_others_jobs(env):
+    case_id, _ = env.make_case()
+    baseline_id = baseline_job(env, case_id)
+    react = env.start(case_id).json()
+    env.drive(env.worker(FakeProvider()))  # ReAct worker
+    assert job_view(env, baseline_id)["status"] == "queued"
+    assert job_view(env, react["job_id"])["versions"]["agent_version"] == execution_versions()["agent_version"]
+    env.drive(env.worker(FakeProvider(), investigation_strategy="baseline"))
+    assert job_view(env, baseline_id)["status"] == "completed"
+
+
+def test_baseline_model_cannot_select_tools(env):
+    case_id, _ = env.make_case()
+    job_id = baseline_job(env, case_id)
+    provider = ScriptedProvider([call("get_account_history", {"case_id": case_id, "window_days": 1, "limit": 1})] * 3)
+    env.drive(env.worker(provider, investigation_strategy="baseline"))
+    view = job_view(env, job_id)
+    model_calls = [a for a in view["actions"] if not a.get("fixed") and a["tool"] != "submit_findings"]
+    assert model_calls and all(a["error"] == "TOOL_NOT_ALLOWED" and not a["evidence_ids"] for a in model_calls)
+    assert view["status"] == "incomplete"  # rounds exhausted without a submission
+
+
+def test_baseline_question_gathers_only_the_intents_tools(env):
+    case_id, _ = env.make_case()
+    job_id = baseline_job(env, case_id, {"intent": "explain_decision", "question": "Why was this reviewed?"})
+    env.drive(env.worker(FakeProvider(), investigation_strategy="baseline"))
+    view = job_view(env, job_id)
+    assert [a["tool"] for a in view["actions"] if a.get("fixed")] == ["get_transaction_evidence",
+                                                                      "inspect_fraud_patterns"]
+    assert view["status"] == "completed"
+
+
+def test_baseline_uses_the_same_output_validation(env):
+    case_id, _ = env.make_case()
+    job_id = baseline_job(env, case_id)
+    fake_ref = "ev:txn:00000000-0000-0000-0000-000000000000:decision"
+    env.drive(env.worker(ScriptedProvider([submission(case_id, [fake_ref])] * 3), investigation_strategy="baseline"))
+    view = job_view(env, job_id)
+    assert (view["status"], view["status_reason"]) == ("incomplete", "INVALID_EVIDENCE_REFERENCES")
+
+
+def test_settlement_releases_unused_reservation_but_charges_never_decrease(env, ledger):
+    # Mirrors the live ledger's history (38,851 charged, cumulative cap 85,000) in an isolated test ledger.
+    budget = ledger.make(85_000)
+    budget.ensure()
+    env.db.execute("INSERT INTO ledger_adjustments (ledger_id, kind, tokens, source, note) VALUES "
+                   "(%s,'historical_carryover',38851,'test-history','offline settlement test')", (budget.ledger_id,))
+    env.db.execute("UPDATE ledger_accounts SET charged_tokens = charged_tokens + 38851 WHERE ledger_id=%s",
+                   (budget.ledger_id,))
+    job = env.start(env.make_case()[0]).json()
+
+    call_id, _ = budget.reserve(job["job_id"], "fake", "m", 10_000)
+    assert budget.status()["reserved_tokens"] == 10_000 and budget.status()["remaining"] == 85_000 - 38_851 - 10_000
+    settled = budget.settle(call_id, "ok", input_tokens=1_200, output_tokens=300)
+    assert settled == {"reserved": 10_000, "charged": 1_500, "basis": "reported_usage"}
+    status = budget.status()
+    assert (status["reserved_tokens"], status["charged_tokens"]) == (0, 40_351)  # 8,500 unused tokens released
+    assert status["remaining"] == 85_000 - 40_351
+
+    rejected, _ = budget.reserve(job["job_id"], "fake", "m", 5_000)
+    assert budget.settle(rejected, "rate_limited")["charged"] == 0
+    assert budget.status()["charged_tokens"] == 40_351 and budget.status()["reserved_tokens"] == 0
+
+    assert budget.reserve(job["job_id"], "fake", "m", 85_000 - 40_351 + 1)[0] is None  # cap still enforced
+    with pytest.raises(psycopg.errors.RaiseException, match="charged_tokens cannot decrease"):
+        env.db.execute("UPDATE ledger_accounts SET charged_tokens = 38851 WHERE ledger_id=%s", (budget.ledger_id,))
+    assert budget.status()["charged_by_basis"] == {"reported_usage": 1_500, "conservative_charges": 0,
+                                                   "historical_carryover": 38_851}

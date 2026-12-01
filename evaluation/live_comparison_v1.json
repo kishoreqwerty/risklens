@@ -1,0 +1,94 @@
+{
+  "version": "live-comparison-v1",
+  "frozen_at": "2026-12-01T00:03:55.842398+00:00",
+  "scenario": {
+    "id": "susp-new-category-high-amount",
+    "sha256": "736fc157c5d0c47a2fcecfa2a7ff348c0ad7d64b3a1beac7fbc4cded3bcb2d71",
+    "request": {
+      "kind": "investigation"
+    }
+  },
+  "model": "gpt-5.4-mini-2026-03-17",
+  "prices_usd_per_mtok": {
+    "input": 0.75,
+    "output": 4.5
+  },
+  "strategies": {
+    "order": [
+      "baseline",
+      "react"
+    ],
+    "baseline": {
+      "agent_version": "fixed-evidence-baseline-v1",
+      "prompt_version": "baseline-prompt-v1",
+      "tool_schema_version": "tools-v3",
+      "prompt_sha256": "3772d51b4693941da42cf9f1afd05dc7a911030b07617d76365a07460ee78500"
+    },
+    "react": {
+      "agent_version": "react-agent-v3",
+      "prompt_version": "investigation-prompt-v3",
+      "tool_schema_version": "tools-v3",
+      "prompt_sha256": "98ead80eacaed55fdbd8b5f75b64b1d830787210ff7df956527a424febfc0474"
+    }
+  },
+  "tools": {
+    "tool_schema_version": "tools-v3",
+    "tool_schema_sha256": "1966eea2016995af0a713cbe8b0a759163d0ec1686dd27d38cb546d36db4c825"
+  },
+  "result_schema_version": "investigation-result-v2",
+  "retrieval": {
+    "index_id": "hash:feature-hash-v1:384:headings-v1",
+    "corpus": [
+      {
+        "doc_id": "pb-account-takeover",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-card-testing-velocity",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-case-handling",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-high-value-review",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-legitimate-explanations",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-model-score-interpretation",
+        "version": 1
+      }
+    ],
+    "chunks": 21,
+    "chunks_sha256": "0ddf5ebafaf501ee821d978cc4ace93030ebf575b78efd982645a377e397fd08"
+  },
+  "limits": {
+    "investigation_max_rounds": 8,
+    "investigation_question_max_rounds": 5,
+    "investigation_max_repairs": 2,
+    "investigation_provider_max_retries": 2,
+    "investigation_max_tool_calls": 12,
+    "investigation_max_output_tokens_per_call": 1200,
+    "investigation_max_output_tokens": 6000,
+    "investigation_max_input_tokens": 80000,
+    "investigation_max_seconds": 180.0,
+    "investigation_provider_timeout_seconds": 30.0,
+    "investigation_tool_result_max_chars": 8000
+  },
+  "evaluation": {
+    "scenarios_v1.json": "694493fd4acdf726f0901d1444bfdd7e5aaa5b19dadb850cdc72a1945ce8b4bc",
+    "checks.py": "d8e1c971a08b20383f3de1a34fb59fe18d1b89a2f9e424cfeebc896ae35fd8c6",
+    "run.py": "710af09befaf2c6791d7dba5f1b3df969cdf888908cb52b7426d8e58882c840f",
+    "live_plan.py": "108276ce246b90ae6a1c08ab7c88068dbc9b9dd093d2aa198888e9c8cc698a1c"
+  },
+  "budget": {
+    "cap": 85000,
+    "charged_at_freeze": 38851,
+    "reserved_at_freeze": 0
+  }
+}

@@ -62,6 +62,8 @@ export function reasonExplanation(reason: string | null | undefined): string | n
   switch (reason) {
     case "PROVIDER_DISABLED":
       return "No investigation provider is configured (the default). Start the worker with INVESTIGATION_PROVIDER=fake for an offline demo; live calls stay disabled.";
+    case "LIVE_LEDGER_UNAVAILABLE":
+      return "The live-call ledger could not be reached, so no paid request was made. Check LIVE_LEDGER_DATABASE_URL and the ledger database.";
     case "LIVE_TOKEN_BUDGET_EXHAUSTED":
       return "The live-call token budget is used up. Raising it is a deliberate operator decision.";
     case "REQUIRED_EVIDENCE_MISSING":

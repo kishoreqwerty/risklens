@@ -23,6 +23,7 @@ from psycopg.rows import dict_row
 
 from investigation.embeddings import make_embedder, vector_literal
 from investigation.settings import InvestigationSettings
+from observability import tracing
 
 CHUNKER_VERSION = "headings-v1"
 MAX_CHUNK_CHARS = 1200
@@ -156,6 +157,13 @@ class Retriever:
             "WHERE e.index_id=%s GROUP BY d.doc_id ORDER BY d.doc_id", (self.index_id,)).fetchall()
 
     def search(self, connection, query: str, k: int) -> list[dict]:
+        # The query text is never put on the span (it can contain the analyst's question).
+        with tracing.span("retrieval.search", {"retrieval.k": k, "retrieval.index": self.index_id}) as current:
+            results = self._search(connection, query, k)
+            tracing.set_attributes(current, {"retrieval.results": len(results)})
+            return results
+
+    def _search(self, connection, query: str, k: int) -> list[dict]:
         index = connection.execute("SELECT dimensions FROM rag_indexes WHERE index_id=%s",
                                    (self.index_id,)).fetchone()
         if index is None:

@@ -1,0 +1,30 @@
+{
+  "version": "retrieval-eval-v1",
+  "description": "Held-out retrieval queries for the synthetic playbook corpus, written in Phase 6 separately from rag/eval_queries.json (development). Queries are grouped as paraphrases of one information need; 'relevant' lists the documents a correct answer should come from, and an empty list means the corpus has no relevant guidance. Labels were assigned by the corpus author after reading the corpus: not independent annotation.",
+  "queries": [
+    {"group": "velocity", "query": "several low-value charges in quick succession before a big one", "relevant": ["pb-card-testing-velocity"]},
+    {"group": "velocity", "query": "rapid sequence of tiny payments checking whether a card works", "relevant": ["pb-card-testing-velocity"]},
+    {"group": "velocity", "query": "how to report counts of recent purchases without guessing them", "relevant": ["pb-card-testing-velocity"]},
+    {"group": "takeover", "query": "customer suddenly buys from a type of merchant never used before", "relevant": ["pb-account-takeover"]},
+    {"group": "takeover", "query": "spending changed abruptly after a quiet period on the account", "relevant": ["pb-account-takeover"]},
+    {"group": "takeover", "query": "we have no information about the login session or the device", "relevant": ["pb-account-takeover"]},
+    {"group": "high_value", "query": "which reason code means the amount crossed the review limit", "relevant": ["pb-high-value-review"]},
+    {"group": "high_value", "query": "is the review threshold a calibrated risk policy", "relevant": ["pb-high-value-review"]},
+    {"group": "high_value", "query": "first expensive purchase from an account that has existed for years", "relevant": ["pb-high-value-review", "pb-legitimate-explanations"]},
+    {"group": "legitimate", "query": "a wedding or moving house changes what someone buys", "relevant": ["pb-legitimate-explanations"]},
+    {"group": "legitimate", "query": "a split shipment produced two similar charges", "relevant": ["pb-legitimate-explanations", "pb-card-testing-velocity"]},
+    {"group": "legitimate", "query": "christmas period spending roughly doubles", "relevant": ["pb-legitimate-explanations"]},
+    {"group": "model_scores", "query": "can I read the xgboost output as the chance of fraud", "relevant": ["pb-model-score-interpretation"]},
+    {"group": "model_scores", "query": "does the isolation forest result change the decision", "relevant": ["pb-model-score-interpretation"]},
+    {"group": "model_scores", "query": "score is empty because the feature pipeline was behind", "relevant": ["pb-model-score-interpretation"]},
+    {"group": "case_handling", "query": "an investigation summary must not change the payment decision", "relevant": ["pb-case-handling"]},
+    {"group": "case_handling", "query": "every claim needs a citation to an evidence identifier", "relevant": ["pb-case-handling"]},
+    {"group": "case_handling", "query": "mark the outcome as not enough evidence instead of guessing", "relevant": ["pb-case-handling"]},
+    {"group": "case_handling", "query": "difference between features stored at decision and history fetched afterwards", "relevant": ["pb-case-handling", "pb-card-testing-velocity"]},
+    {"group": "no_relevant", "query": "refund policy for international wire transfers", "relevant": []},
+    {"group": "no_relevant", "query": "how to reset an analyst password", "relevant": []},
+    {"group": "no_relevant", "query": "anti money laundering reporting deadline", "relevant": []},
+    {"group": "no_relevant", "query": "chargeback dispute filing deadlines for merchants", "relevant": []},
+    {"group": "no_relevant", "query": "kubernetes pod restart procedure", "relevant": []}
+  ]
+}

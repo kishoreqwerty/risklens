@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from confluent_kafka import Producer
 
 from app.database import connect
+from observability import metrics as obs
 from streaming.kafka import EVENT_SCHEMAS, ensure_topic, partition_key, producer_config
 from streaming.settings import StreamingSettings
 
@@ -97,6 +98,7 @@ def publish_batch(settings, producer: Producer, *, after_ack=None) -> BatchResul
                     (partition, offset, row["id"]),
                 )
                 result.published += 1
+                obs.OUTBOX_PUBLISHED.labels(obs.bounded(row["event_type"], obs.EVENT_TYPES)).inc()
             else:
                 connection.execute(
                     "UPDATE outbox_events SET publish_attempts = publish_attempts + 1, last_publish_error = %s "
@@ -104,6 +106,7 @@ def publish_batch(settings, producer: Producer, *, after_ack=None) -> BatchResul
                     (str(error)[:500], row["id"]),
                 )
                 result.failed += 1
+                obs.OUTBOX_FAILED.labels(obs.bounded(row["event_type"], obs.EVENT_TYPES)).inc()
     return result
 
 
@@ -120,6 +123,7 @@ def run(settings, stop: threading.Event, *, idle_exit: bool = False, after_ack=N
         except Exception:
             if after_ack is not None:
                 raise
+            obs.OUTBOX_BATCH_ERRORS.inc()
             log.exception("Publish batch failed; retrying in %.1fs", backoff)
             stop.wait(backoff)
             backoff = min(backoff * 2, settings.publisher_max_backoff_seconds)
@@ -147,6 +151,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     settings = StreamingSettings()
+    obs.start_server_from_env()
     log.info("Publishing outbox events to %s", settings.kafka_topic)
     while not stop.is_set():
         try:

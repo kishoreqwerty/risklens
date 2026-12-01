@@ -18,6 +18,7 @@ import psycopg
 import redis
 from confluent_kafka import Consumer, KafkaError, KafkaException
 
+from observability import metrics as obs
 from streaming.kafka import EventError, consumer_config
 
 log = logging.getLogger("risklens.consumer")
@@ -51,6 +52,7 @@ class Database:
     def close(self):
         self.reset()
 
+LAG_INTERVAL_SECONDS = 5.0  # watermark queries are network calls; do not run them per message
 
 def dead_letter(database: Database, name: str, message, error: Exception):
     connection = database.get()
@@ -77,8 +79,18 @@ def run_consumer(name: str, settings, group_id: str, handler, stop: threading.Ev
     totals = {"processed": 0, "dead_lettered": 0, "retries": 0}
     idle = 0
     last_tick = time.monotonic()
+    label = obs.bounded(name, obs.CONSUMERS)
+    last_lag = 0.0
     try:
         while not stop.is_set():
+            if time.monotonic() - last_lag >= LAG_INTERVAL_SECONDS:
+                last_lag = time.monotonic()
+                try:
+                    lag = obs.consumer_lag(consumer)
+                    if lag is not None:
+                        obs.CONSUMER_LAG.labels(label).set(lag)
+                except KafkaException:
+                    log.warning("Could not read consumer lag", exc_info=True)
             message = consumer.poll(settings.consumer_poll_seconds)
             if on_tick is not None and (message is None or time.monotonic() - last_tick >= tick_seconds):
                 on_tick(consumer)
@@ -106,11 +118,13 @@ def run_consumer(name: str, settings, group_id: str, handler, stop: threading.Ev
                                 message.offset(), error)
                     dead_letter(database, name, message, error)
                     totals["dead_lettered"] += 1
+                    obs.CONSUMER_MESSAGES.labels(label, "dead_lettered").inc()
                     break
                 except TRANSIENT:
                     log.warning("Transient failure; retrying in %.1fs", backoff, exc_info=True)
                     database.reset()
                     totals["retries"] += 1
+                    obs.CONSUMER_MESSAGES.labels(label, "retry").inc()
                     if stop.wait(backoff):
                         return totals  # stop without committing: the message will be redelivered
                     backoff = min(backoff * 2, 30)
@@ -118,6 +132,7 @@ def run_consumer(name: str, settings, group_id: str, handler, stop: threading.Ev
                 before_commit(message)
             consumer.commit(message=message, asynchronous=False)
             totals["processed"] += 1
+            obs.CONSUMER_MESSAGES.labels(label, "processed").inc()
             if max_messages is not None and totals["processed"] >= max_messages:
                 break
     finally:

@@ -43,6 +43,7 @@ from psycopg.rows import dict_row
 
 from app.feature_store import RedisFeatureStore
 from app.features import NUMERIC_FEATURES, compute_features
+from observability import metrics as obs
 from streaming.consumer import Database, run_consumer
 from streaming.kafka import EventError, ensure_topic, parse_event
 from streaming.settings import StreamingSettings
@@ -206,6 +207,7 @@ def main():
         print(json.dumps(rebuild(make_store(settings), database)))
         database.close()
         return
+    obs.start_server_from_env()  # only when METRICS_PORT is set
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())

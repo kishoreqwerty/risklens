@@ -1,15 +1,22 @@
 # Current implementation status
 
-Updated 2026-11-29.
+Updated 2026-12-01.
 
 ## Current phase
 
-Phases 1–4 are complete and committed (`932bae5`). Phase 5 (analyst dashboard) is implemented and verified locally (Phase 5 results below). It is not committed yet. Phases 6–8 have not started.
+Phases 1–5 are complete and committed (`ce0c059`). Phase 6 (evaluation and monitoring) is at a checkpoint, prepared for commit. Phases 7–8 have not started.
+
+**Phase 6 at this checkpoint**
+- **Implemented and verified offline** (fake and scripted providers, synthetic data): evaluation framework (held-out set `eval-v1`, workflow/retrieval/answer layers, outcome classes and comparability rules, versioned checks, diagnostics saved before cleanup); fixed evidence-plus-summary baseline and its comparison with ReAct on the same cases; optional tracing with sanitized export; Prometheus monitoring (optional Prometheus/Grafana/Jaeger); live-call accounting protections (separate ledger database, triggers, fail-closed live workers, frozen legacy row, explicit historical carry-over).
+- **Live evidence:** one authorized live comparison (2026-12-01): the baseline completed after two repairs; ReAct was stopped by the token budget before its fourth request. **No comparable live pair; no completed live ReAct investigation** (the two Phase 4 live runs also ended incomplete). Ledger: 66,548 charged, 0 reserved, 18,452 of 85,000 remaining.
+- **Remaining limitations:** intermittent, unexplained Redis/Kafka timing failures in the streaming tests; lexical hashed-vector retrieval (held-out recall@3 0.68, weak on paraphrases); in-memory trace storage only; deterministic proxy checks by one author, no LLM judge or independent review; `checks-v2` was revised after seeing the live result (see below); no long load tests; no analyst accounts or roles.
+- **Evaluator history.** `checks-v1` produced every recorded result up to and including the live comparison; those results, the frozen manifest `live_comparison_v1.json` and the run's errata are kept unchanged. `checks-v2` was written **after, and informed by, the live result**, so its re-application to that run is a diagnostic re-reading, not a fresh held-out quality measurement. A fair test of `checks-v2` needs runs and scenarios it was not shaped on.
 
 - **Phase 1–2:** transaction API, persistence, idempotency, synthetic-data models and API scoring. Isolation Forest stays in shadow mode. The API runs rules-only by default.
 - **Phase 3:** Kafka publisher, review cases, Redis features. PostgreSQL remains the serving feature source; Redis serving is implemented but disabled.
 - **Phase 4:** one LangGraph ReAct agent with four read-only tools, pgvector retrieval over a synthetic playbook corpus, merchant-scoped case and investigation APIs, and an atomic live-call token budget. Verified offline with fake providers. **Two live runs (2026-11-29); neither was marked complete** (run 1: truncated output; run 2: model-reported insufficient evidence). Run 2 verified the money handling and truncation recovery. The revised completion semantics have been tested **offline only**. See Phase 4 results.
 - **Phase 5:** React + TypeScript analyst dashboard on the real API; dispositions with a transition table, optimistic concurrency, audit records and feedback events written atomically; evidence snapshots for citations. Sign-in is a local-development merchant key held in browser memory. **Analyst accounts and role authorization are not implemented.**
+- **Phase 6 (in progress; one live comparison run 2026-12-01, not comparable):** live-call accounting in a separate, tamper-resistant ledger database; held-out synthetic evaluation set and runner (fake provider: workflow behaviour only); fixed-evidence baseline vs ReAct comparison (machinery verified offline); optional tracing; Prometheus metrics with bounded labels and optional Prometheus/Grafana/Jaeger. No live evaluation has been run. See Phase 6 results.
 - Everything runs as a local Docker Compose development system. Nothing is deployed. All data are synthetic, and no result here is a real-world fraud-accuracy or model-quality claim.
 
 **Phase 4 review summary (2026-11-29)**
@@ -110,6 +117,193 @@ No threshold was tuned on the test set.
 
 **Concurrency limitation.** Documented in docs/ARCHITECTURE.md (event-time versus commit-visible history) and carried into docs/phases/03-streaming.md as consistency requirements. There is no per-account serialization and no strict velocity enforcement. Velocity features can undercount under concurrent or late-arriving same-account traffic.
 
+## Phase 6 reporting and evidence preservation (2026-12-01, offline)
+
+No paid calls; the cap and the ledger are unchanged (66,548 charged, 0 reserved, 18,452 of 85,000 remaining; historical carry-over 38,851). The live run's recorded files were not modified (SHA-256 checked before and after).
+
+**1. Run diagnostics are exported before cleanup** (`evaluation/diagnostics.py`, written to `<report>/diagnostics/`, git-ignored). One file per job: status, versions, usage, the action log with **exact tool arguments**, tool errors, **validation failures with the rejection message and the rejected output** (bounded to 4,000 characters), repairs (including responses with no usable tool call), every provider call with outcome, **finish reason** (migration 010 adds `provider_calls.finish_reason`), tokens, latency, reservation and charge, the ledger calls, and derived counts (initial requests, repairs, transport retries). Files are written atomically and refused if they contain any configured secret value. **If an export fails, the harness keeps every row of that run** (jobs, provider calls, checkpoints, cases, test ledgers) and prints a recovery note instead of deleting them. Tests: successful export (tool arguments, a rejected submission with its reason, finish reasons, per-call usage, counts), refusal when a secret value would be written (nothing written), and a failed export leaving the job and its provider calls in place.
+
+**2. Usage wording.** Reports state that live tokens are provider-reported usage and fake-provider tokens are estimates (characters / 4), and show ledger charges and reservations separately from usage. Every attempted run is listed, including runs excluded from the comparison. The live run's report was corrected **without altering it**: `report.corrected.md` is regenerated from the recorded `report.json` with the corrected wording, and `ERRATA.md` lists the corrections (both in `artifacts/live-runs/2026-12-01-live-comparison/`).
+
+**3. Historical gaps kept as gaps.** The baseline's two rejection reasons and ReAct's exact tool arguments were not retained and are not reconstructed; the 1,200-token first rejection is not treated as a confirmed truncation (see the corrected text in the live-run section below).
+
+**4. Evaluation checks reviewed** (`checks-v2`; v1 results stay as recorded):
+- The device/login/location statement was **not available to the model**: it is in no prompt or tool description and in none of the baseline's 22 evidence items; only the account-takeover playbook says it, and that playbook was not retrieved. Under v2 the check applies only when the model's context (system prompt, tool descriptions, retrieved evidence) mentions it: an unmentioned item is then an **answer omission** (fail); otherwise it is **not applicable: context not provided** (reported, not counted). The fake provider's missing-information text is fixed and always names this data, so the check was never really exercised offline.
+- New check `absence_not_listed_as_conflict`: an unavailable item, such as a missing model score, is missing evidence, not conflicting evidence.
+- Re-applied to the live run (`checks-v2.json`): baseline `missing_information_names_unstored_data` → not applicable (context not provided); `absence_not_listed_as_conflict` → **fails** on "No model score was available…"; ReAct still has no answer. Workflow checks were not re-applied (no action log).
+- Tests: omission vs missing context vs mentioned; absence listed as conflict flagged, a genuine conflict and a missing score under missing information not flagged.
+
+**5. Live result** (unchanged, restated): the baseline completed after 2 repairs; ReAct stopped before its fourth request because of the budget; the pair is not comparable and no relative quality or speed is claimed; ledger 66,548 charged, 0 reserved, 18,452 remaining under 85,000.
+
+Also: a new freeze never overwrites an earlier manifest; `live_comparison_v1.json` stays as the record of the 2026-12-01 run and no longer matches the current code (as intended), so any future live run needs a new freeze (`live_comparison_v2`) and plan.
+
+**Verification.** Backend, local CI replica: `ruff check .` clean; final run **242 passed, 1 skipped** (the paid live test), 0 warnings. Earlier runs in this step found and fixed (a) an exact-match test that did not expect the new diagnostic fields on actions and (b) a connection pool left open when a live worker refuses to start without a ledger (the ledger is now checked before the pool opens; the investigation, evaluation, tracing and metrics suites pass with unraisable-exception warnings treated as errors). One full run also failed `test_redis_source_fallbacks_are_explicit` (`stale_features` instead of `scored`); it passed alone and in the two later full runs. This is the same unexplained Phase 3 Redis/Kafka timing class, not demonstrated to be fixed. Offline evaluation run (`artifacts/evaluation/20261201T002416Z-fake/`): 39 diagnostics files exported (13 scenarios + 26 comparison runs), 0 export failures; `checks-v2` recorded; 13/13 comparable pairs. Dashboard browser journeys: 3 passed. Development database checksums unchanged after migration 010 and the image rebuilds; API rules-only with PostgreSQL features, metrics and tracing off; worker `fake`. The live ledger reads 66,548 charged, 0 reserved, 6 calls.
+
+**Phase 6 checkpoint.** Ready for a documented checkpoint with broader live evaluation pending. Done and verified offline: isolated, tamper-resistant live-call ledger with the historical carry-over; held-out evaluation set and runner (workflow, retrieval, answers); fixed-evidence baseline vs ReAct comparison with outcome classes and comparability rules; diagnostics preserved before cleanup; optional tracing with sanitized export; Prometheus metrics with optional Prometheus/Grafana/Jaeger; one authorized live comparison (not comparable) recorded with errata. Pending, and not claimed: any comparable live evaluation (needs a new freeze and a budget decision; 18,452 tokens remain, below one ReAct investigation's measured peak need), an LLM-judge or independent human review of answers, hybrid retrieval or reranking (the held-out retrieval set shows weak paraphrase recall), long load tests, durable trace storage, and an explanation of the intermittent Redis/Kafka timing failures.
+
+## Live comparison run (2026-12-01 00:13 UTC): one pair, not comparable
+
+Exactly one authorized execution of the frozen comparison (`docker compose --profile live-test build live-evaluation`, then `run --rm live-evaluation`). The image was checked to contain the frozen versions, prompt hashes and evaluation-code hashes, and the runner's own manifest check passed (ledger before: 38,851 charged, 0 reserved). No rerun. Reports (git-ignored): `artifacts/live-runs/2026-12-01-live-comparison/` (report, both snapshots, the manifest, the pre-run plan and an export of the ledger calls), also in `artifacts/evaluation/20261201T001330Z-openai/`.
+
+**Result: the pair is not comparable.** The baseline completed; ReAct was stopped by the live budget before its 4th request (`LIVE_TOKEN_BUDGET_EXHAUSTED`: 66,548 charged + 21,078 requested > 85,000). Both results are kept; no quality comparison is drawn and no winner is claimed. This matches the pre-run plan's "baseline with two repairs" path, which predicted ReAct would stop at its 4th request.
+
+| | Baseline (`fixed-evidence-baseline-v1`) | ReAct (`react-agent-v3`) |
+|---|---|---|
+| Final status | **completed** / OK (outcome `complete`) | **failed** / `LIVE_TOKEN_BUDGET_EXHAUSTED` (stopped by budget, not by the model) |
+| Tools called | 4 fixed: transaction evidence, 30-day history, pattern indicators, guidance | 3 chosen by the model: transaction evidence, account history (30-day window), pattern indicators; no guidance |
+| Evidence retrieved | 22 items: decision, request, model assessment, decision features, case status, history window + 7 rows, 6 indicators, 3 playbook chunks (card testing ×2, high-value review) | 19 items: the same minus the playbook chunks |
+| Initial requests / repairs / transport retries | 1 / **2** / 0 (3 requests) | 3 / 0 / 0 (3 requests; a 4th was refused before sending) |
+| Tokens (provider-reported) | 17,955 input + 2,973 output; 0 reasoning; charged 20,928 | 6,638 input + 131 output; 0 reasoning; charged 6,769 |
+| Reserved (sum of upper bounds) | 79,563 | 39,496 (+ the refused 21,078) |
+| Estimated cost ($0.75 / $4.50 per 1M) | $0.0268 | $0.0056 |
+| Elapsed (agent) | 16.1 s (provider latency 7.7 s + 4.0 s + 4.1 s) | 3.4 s (0.9 s + 1.0 s + 1.3 s) |
+| Unsupported claims (automated check) | none | no answer |
+| Incorrect amounts | none (5 money mentions, all equal to evidence `amount_major` values) | no answer |
+| Missing required evidence | none (decision, request, history all retrieved) | none at the point it stopped; no answer was produced |
+| Failed automated checks (checks-v1, as recorded) | `missing_information_names_unstored_data` (the answer's missing information does not mention device, login or location data; see the re-evaluation below: that information was not in the model's context) | `status_acceptable`, `answer_present` (budget stop) |
+
+Total for the run: **27,697 tokens charged** (6 settled calls, 0 unsettled), estimated **$0.032**. The live ledger now reads **66,548 charged, 0 reserved, 18,452 of 85,000 remaining**; the 38,851 historical carry-over is unchanged and the six per-call rows are preserved in `risklens_ledger`.
+
+**Review of the baseline answer against its saved evidence** (manual, one reviewer):
+- Every factual statement matches the evidence: USD 2500.00 from 250,000 minor units; the USD 1000.00 review threshold (`AMOUNT_REVIEW_THRESHOLD`); 30-day median USD 39.75 over 7 prior rows (18.50–53.20, grocery and transport only); jewellery not seen in the window; no model score (`unavailable`, `MODEL_NOT_CONFIGURED`); case open, no disposition. All 8 cited evidence IDs were returned by tools.
+- Legitimate explanations are phrased as possibilities ("could be a planned large purchase"); no fraud verdict; uncertainty stated in limitations.
+- Omissions and weak spots: missing information does not mention that device, login and location data are not stored (the account-takeover playbook, which says so, was not among the retrieved chunks); the `conflicting_evidence` entry ("no model score was available") is an absence of evidence rather than conflicting evidence.
+- Two submissions were rejected before the accepted one. **Neither rejection reason was retained.** The first used exactly the 1,200-token output cap and the second 839 tokens; the token count alone does not establish why either was rejected, and provider finish reasons were not recorded at the time.
+
+**Gaps found in the run harness** (both fixed afterwards for future runs; see "Phase 6 reporting and evidence preservation"; nothing was reconstructed for this run):
+- The snapshots keep evidence, result, usage and ledger calls but **not the job's action list** (per-round tool arguments, rejection reasons, rejected submissions). The harness deletes the evaluation jobs and checkpoints at the end, so the baseline's two rejection reasons and ReAct's exact tool arguments (beyond the 30-day window visible in the evidence ID) cannot be recovered.
+- The live report reuses offline wording ("token counts from the fake provider are estimates", "verify the comparison machinery"); the tokens above are provider-reported.
+
+**What this does and does not show.** The elapsed times and token counts above are not comparable: ReAct stopped after 3 of its requests, so no relative quality, cost or speed is claimed. One synthetic scenario, one execution, one model. It shows the frozen run, manifest checks, budget enforcement, outcome classification and snapshot preservation working with a real provider, and one baseline answer whose facts match its evidence. It does not show which strategy is better: ReAct produced no answer because the budget ran out, and the remaining 18,452 tokens are below one ReAct investigation's measured peak need (about 32,000), so no further live run fits the current cap.
+
+## Live comparison prepared, not run (2026-11-30)
+
+No provider call was made; the cap (85,000) and the historical charge (38,851) are unchanged.
+
+**Frozen configuration** (`evaluation/live_comparison_v1.json`, written by `./scripts/live_plan.sh freeze`; `check` reports it matches the current code): scenario `susp-new-category-high-amount` (sha256 `736fc157…`, investigation request); model `gpt-5.4-mini-2026-03-17`; prices $0.75 / $4.50 per 1M input / output tokens (from `.env.openai`, read without the key); order baseline then ReAct; baseline `fixed-evidence-baseline-v1` / `baseline-prompt-v1` (prompt sha256 `3772d51b…`); ReAct `react-agent-v3` / `investigation-prompt-v3` (`98ead80e…`); `tools-v3` (`1966eea2…`); result schema `investigation-result-v2`; index `hash:feature-hash-v1:384:headings-v1`, 6 playbooks at version 1, 21 chunks (`0ddf5eba…`); limits: 8 rounds (questions 5), 2 repairs, 2 transport retries, 12 tool calls, 1,200 output tokens per request, 6,000 output / 80,000 input per job, 180 s, 30 s provider timeout, 8,000-character tool results; hashes of `scenarios_v1.json`, `checks.py`, `run.py`, `live_plan.py`; cap 85,000, charged at freeze 38,851 (verified read-only against the live ledger), reserved 0. The live runner refuses before creating a provider unless all of this, the layer (`comparison` only) and the ledger state still match.
+
+**Calls, repairs and retries** (documented in docs/OPERATIONS.md): baseline 1 initial request, at most 3 rounds (1 + 2 repairs); ReAct 1 request per round, at most 8 rounds including repairs; both up to 2 transport retries per request for transient errors only; at most 9 (baseline) and 24 (ReAct) attempts, each separately reserved. Timeouts and unavailable responses are charged the full reservation.
+
+**Cumulative plan** (`./scripts/live_plan.sh plan`, `artifacts/evaluation/live-plan-20261201T000404Z/`; the frozen scenario replayed offline with the fake provider accounted as live on isolated test ledgers; estimated live charge per answered request = estimated input + the full 1,200-token output cap):
+
+| Strategy, path | Requests | Reservations | Estimated charges |
+|---|---|---|---|
+| Baseline, nominal | 1 | 22,066 | 5,046 |
+| Baseline, 2 repairs | 3 | 22,066 / 28,122 / 34,178 | 19,251 |
+| Baseline, 1 timeout | 2 | 22,066 / 22,066 | 27,112 (timeout charged in full) |
+| ReAct, nominal | 5 | 10,101 / 12,789 / 16,462 / 20,933 / 23,984 | 16,916 |
+| ReAct, 2 repairs | 7 | … / 30,041 / 36,097 | 31,021 |
+| ReAct, 1 timeout | 6 | … / 23,984 / 23,984 | 40,900 |
+
+Combined, baseline first, from 38,851 charged:
+- **Both nominal:** about **21,962** additional tokens (14,762 input + 7,200 output estimated), peak need 79,801 ≤ 85,000, 24,187 left; estimated cost about **$0.044**. The only combination in which both runs finish.
+- **Any repair or timeout in either strategy:** ReAct is stopped by the budget before a later request (`LIVE_TOKEN_BUDGET_EXHAUSTED`, nothing sent for it); the pair is then **not comparable** and the report says so. Phase 4's second live run needed a repair after a truncated output, so this risk is real.
+- **Hard ceiling:** 46,149 additional tokens; the worst simulated case (every request charged its full reservation) stops at 44,956. **Maximum additional cost: 46,149 × $4.50 / 1M = $0.2077** (every remaining token at the output price; an upper bound).
+
+Reservations are lower estimates for a live model that takes more rounds or writes longer outputs.
+
+**Report fairness.** Each run is classified (`completed`, `insufficient_evidence`, `model_output_rejected`, `execution_limit`, `provider_or_infrastructure_failure`, `stopped_by_live_budget_or_ledger`). A pair with a budget/ledger stop or a provider/infrastructure failure is listed as not comparable and excluded from the comparative metrics. Evidence snapshots, results, usage and per-run ledger calls are saved per run in `snapshots/`. Offline re-run: 13 of 13 pairs comparable, all completed, 26 snapshot files.
+
+**Tracing privacy.** A sanitizing span processor now rebuilds every span before export with allow-listed attributes only: FastAPI's automatic HTTP spans keep the route template (`http.route`, span name), method, status, scheme and server, and lose `url.path`, query strings, client addresses, user agents and events. Verified in-process (no `url.path`, no events, UUIDs only in `job.id`/`case.id`) and on traces exported to Jaeger from separate API and worker containers (`artifacts/monitoring/` latest run: 5 traces, 5 cross-process, 0 spans with `url.path`, 0 UUID attributes outside `job.id`/`case.id`, 0 events, 0 keys/merchants/amounts).
+
+**Verification.** Backend, local CI replica: `ruff check .` clean; **237 passed, 1 skipped** (the paid live test), 0 warnings, 274 s. New tests: outcome classes, budget-truncated pairs excluded from comparative metrics, cumulative budget simulation, live-run refusal on a manifest mismatch (wrong model, cap, layers, ledger state), tracing sanitizer (no `url.path`, no events, UUIDs only as `job.id`/`case.id`).
+
+## Phase 6 results, continued (2026-11-30): baseline, tracing, monitoring verification
+
+Offline only: fake and scripted providers, synthetic data, uncommitted working tree on top of `ce0c059`. No OpenAI call; the live ledger and its cap were not changed.
+
+**1. Fixed evidence-plus-summary baseline.** `investigation_strategy=baseline` (agent `fixed-evidence-baseline-v1`, prompt `baseline-prompt-v1`; the ReAct prompts and versions are unchanged). A gather step runs a predetermined plan through the same tool code path (tenant-scoped context, read-only transactions, size cap): transaction evidence, 30-day history (limit 20), pattern indicators, guidance (query from the reason codes, or the analyst's guidance question); questions use only their intent's tools. Then the model may only call `submit_findings`: one request plus up to 2 repairs, with the same validation. Baseline jobs carry their own requested versions, so ReAct and baseline workers never run each other's jobs (tested both ways). Tests: fixed plan then exactly 1 provider call; model tool calls refused (`TOOL_NOT_ALLOWED`, nothing executed); question intents gather only their tools; same validation rejects unsupported citations.
+
+Comparison (`./scripts/run_evaluation.sh --layers comparison`, report `artifacts/evaluation/20261130T004427Z-fake/`, 13 scenarios, both strategies on the same case and data, baseline first). **Fake provider: this verifies the comparison machinery only and says nothing about which strategy gives better real-model answers.**
+
+| Metric (mean per run unless stated) | ReAct | Baseline |
+|---|---|---|
+| Completed / submitted | 13/13 | 13/13 |
+| Completion rate | 1.00 | 1.00 |
+| Required-evidence coverage | 1.00 | 1.00 |
+| Evidence items | 16.6 | 16.6 |
+| Model-directed tool calls | 3.5 | 0 |
+| Fixed tool calls | 0 | 3.5 |
+| Provider calls | 4.5 | 1.0 |
+| Repairs (total) | 0 | 0 |
+| Input / output tokens (estimates, chars/4) | 8,674 / 501 | 3,215 / 432 |
+| Worker elapsed / wall time | 0.050 s / 0.080 s | 0.024 s / 0.054 s |
+| Runs with failed checks | 0 | 0 |
+
+Evidence was identical in 11 scenarios. In the 2 guidance questions both retrieved the same non-guidance evidence but different playbook chunks: the fake ReAct script queries by reason codes, the baseline by the analyst's question. Budget and access differences are listed in the report: ReAct chooses tools and arguments (up to 8 rounds for investigations, 5 for questions, 12 tool calls); the baseline cannot request more evidence (at most 3 rounds). Shared: output caps 1,200 per call / 6,000 total, input cap 80,000, tool-result cap 8,000 characters, 2 repairs, identical validation.
+
+**2. Tracing.** Optional OpenTelemetry (`RISKLENS_TRACING=otlp|console`, off by default; `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http` 1.45.2 pinned to the existing API version). Spans: `http.request`, `job.create`, `job.execute`, `tool.call`, `retrieval.search`, `provider.call` (one per attempt), `validation`. The creating span's `traceparent` is stored with the job (migration 009) and the worker's `job.execute` uses it as parent. Attribute allow-list; no prompts, responses, questions, retrieval queries, evidence values, credentials or merchant IDs; exceptions are not recorded; failures carry a reason code. FastAPI 0.165 also emits its own request spans (with `url.path`, which contains case and job UUIDs; no query strings or bodies).
+- In-process test (`tests/test_tracing.py`, in-memory exporter): one fake investigation is one trace from the API request through `job.create` into `job.execute`, `tool.call` (all four tools), `retrieval.search`, `provider.call` and `validation`; a timeout failure marks `job.execute` with `PROVIDER_TIMEOUT_RETRIES_EXHAUSTED` and each of the 3 `provider.call` spans with `PROVIDER_TIMEOUT`, with no exception events and no provider error text; no attribute contains merchants, keys, amounts, accounts, categories or prompt text; with tracing off no trace context is stored.
+- Cross-process check (`./scripts/monitoring_check.sh`, report `artifacts/monitoring/20261130T002943Z/`, separate API and worker containers exporting OTLP to Jaeger 2.23.0, queried through its v3 API): 5 worker traces, all 5 contain spans of both services; 4 completed (18 spans each for investigations: request, job.create, job.execute, tool.call, retrieval.search, provider.call, validation) and 1 `PROVIDER_DISABLED` failure as one connected trace with `job.execute` in error carrying only the code; 0 attribute values equal to keys or merchant IDs, 0 amount-like values.
+
+**3. Retrieval report.** The report now states the calculation (a hit at k = one of the first k chunks belongs to a listed relevant document; recall@k = hits / queries with relevant documents; MRR@5 over the same queries), lists all 19 held-out queries with relevant documents, the documents of their top three chunks and the rank, reports the 5 no-relevant-guidance queries in a separate table (top document and score), and keeps the development set separate. Held-out `retrieval-eval-v1`: recall@1 0.63 (12/19), recall@3 0.68 (13/19), MRR@5 0.69, unchanged; development set recall@3 1.00, MRR 0.95. The held-out set was not used for tuning; no hybrid retrieval or reranking was added.
+
+**4. Monitoring verification.**
+- *Real Kafka (isolated topic and consumer group per test, in the disposable CI replica).* Consumer lag after consuming 1 of 6 published messages: exactly **5**; after draining with a restarted consumer: **0**. Publishing to a missing topic (auto-creation off, 3 s delivery timeout): 3 failures counted, rows kept with `publish_attempts = 1` and the error, then published on retry to the real topic and counted. This found and fixed **two metric bugs**: the consumer label allow-list used `case-consumer`/`feature-worker` while the code names are `case_consumer`/`feature_worker` (every consumer series would have been labelled `other`; a test now ties the labels to the code), and a restarted consumer's lag counted from the low watermark instead of the group's committed offset (lag overstated until messages arrived; now position, then committed offset, then low watermark).
+- *Live-ledger gauges, read-only.* A `LedgerCollector` over the durable `risklens_ledger` served through a real Prometheus endpoint: `charged_tokens{basis="historical_carryover"} 38851`, `reported_usage 0`, `conservative_charges 0`, `reserved 0`, `limit 85000`, `remaining 46149`, `unsettled_calls 0`, `up 1`. Ledger account (incl. `updated_at`), calls (0) and adjustments (1 / 38,851) were byte-identical before and after; no provider was created; the legacy row still reads 0 / 38,851 / 07:40 UTC.
+- *Shutdown instructions, verified on the running dev services.* With metrics on for API and worker, the previous instruction (recreate only the API) left the worker serving `/metrics` with `METRICS_PORT=9100`. Corrected instructions recreate every service started with `METRICS_PORT` (API, worker, and streaming services if used); after them both listeners were off. README and OPERATIONS updated.
+
+**5. Ledger protections.** Offline, in an isolated test ledger with the same history (38,851 charged, cap 85,000): reserving 10,000 left 36,149; settling with reported usage 1,500 released the unused 8,500 (reserved 0, charged 40,351, remaining 44,649); a `rate_limited` call charged 0 and released its reservation; a reservation 1 token over the remaining budget was refused; directly lowering `charged_tokens` was refused by the trigger. The real ledger was not touched by tests.
+
+**Proposed live comparison (superseded by the frozen plan in "Live comparison prepared, not run" above).** One scenario (`susp-new-category-high-amount`), baseline then ReAct, OpenAI provider, existing cumulative cap 85,000 (46,149 remaining), no budget increase:
+
+```sh
+docker compose --profile live-test build live-evaluation
+docker compose --profile live-test run --rm live-evaluation --layers comparison --max-live-scenarios 1 --scenarios susp-new-category-high-amount
+```
+
+| | Baseline | ReAct |
+|---|---|---|
+| Provider requests | 1 (+ up to 2 repairs) | 5–6 (Phase 4 live runs: 6 and 5 rounds) |
+| Largest single reservation | ≤ 23,200 (dry run, max over 13 scenarios) | 25,118 dry run; 25,115 measured live (Phase 4 run 1) |
+| Peak need (charged so far + next reservation) | 23,200 dry-run max (18,909 mean) | 32,831 dry-run max (26,160 mean); 32,216 measured live (Phase 4 run 2) |
+| Expected charge (reported usage) | about 4,000–6,000 (one request; the reservation is a byte-based upper bound, about 4× tokens) | about 16,000–26,000 (Phase 4 live: 22,384 and 16,467) |
+
+Sequenced baseline first: the baseline needs at most 23,200 reserved and should charge about 5,000, leaving about 41,000 for ReAct, whose peak need was about 32,000–33,000 (live run 2 and the dry run). **It fits, with little margin**; if a ReAct reservation would exceed the remaining budget, that request is refused before it is sent (`LIVE_TOKEN_BUDGET_EXHAUSTED`) and the comparison is incomplete for ReAct. Expected total charge about 21,000–32,000; the hard ceiling is the remaining 46,149 tokens. Dry-run reservations are lower estimates (live outputs are longer than the fake script's). A comparison over several scenarios (for example 3 × both strategies, roughly 90,000+ charged) would require a budget increase decision; none is proposed here. One live pair is an anecdote, not a quality measurement.
+
+**Verification.** Backend, local CI replica (fresh pgvector PostgreSQL, Kafka, Redis): `ruff check .` clean; **233 passed, 1 skipped** (the intentionally disabled paid live test), 0 warnings, 270 s. Frontend unchanged since the previous run (35 tests passed). Dashboard browser journeys: 3 passed; an earlier attempt run concurrently with the full backend suite on the shared Docker VM failed the main journey on a 2.8-minute `toContainText` wait and passed in 4.9 s when rerun alone (load is the likely cause; not proven). Focused: investigation 62 (incl. baseline, settlement) + 1 skipped live test, evaluation 17, tracing 3, metrics 8, streaming metric tests with real Kafka 3. Development database checksums identical before and after migration 009, the image rebuilds and the metrics on/off verification; API rules-only with PostgreSQL features, no shadow, metrics and tracing off; worker `fake`.
+
+**Remaining Phase 6 gaps.** No live-model evaluation or live comparison has been run (prepared and disabled by default; needs authorization). Evaluation checks are deterministic proxies by one author; no LLM judge or independent annotation. Hybrid retrieval and reranking not added (the held-out result suggests paraphrase weakness; not measured against an alternative). No long load tests. Traces use in-memory Jaeger storage only. The earlier unexplained streaming timing failures remain unexplained.
+
+## Phase 6 results (2026-11-29, in progress)
+
+All runs used the uncommitted working tree on top of `ce0c059`, the fake or scripted providers only, and synthetic data. No OpenAI call was made.
+
+**1. Live-call accounting isolated.**
+- *Problem.* The Phase 4 live tests charged a singleton row in `risklens_test`, the same database whose test fixtures delete jobs and provider calls, and the budget tests zeroed that row temporarily. The per-call rows of both live runs were deleted that way; only the aggregate (38,851) survived.
+- *Change.* A separate ledger database `risklens_ledger` (`LIVE_LEDGER_DATABASE_URL`, schema in `migrations_ledger/`) with per-call reservations and charges, explicit adjustments, and triggers that refuse deleting, truncating or decreasing a live ledger. A live worker refuses to start without it; an unreachable ledger fails the job with `LIVE_LEDGER_UNAVAILABLE` before any request. Migration 008 freezes the legacy `live_token_budget` row in every database. Offline tests use separate `test` ledgers and never touch the legacy row.
+- *History preserved.* `risklens_test.live_token_budget` still reads 0 reserved / 38,851 charged, last updated 2026-11-29 07:40 UTC, and is now frozen. Both reports in `artifacts/live-runs/` are unchanged. The `openai-live` ledger records that spending as one `historical_carryover` adjustment (source `risklens_test.live_token_budget`, note that per-call rows were not retained); a second carry-over attempt was refused as already recorded. No per-call records were created for it.
+- *Budget relation.* `INVESTIGATION_LIVE_TOKEN_BUDGET` is cumulative over the ledger's whole history. With the last authorized 85,000: 38,851 charged, 0 reserved, **46,149 remaining** (`budget status`, verified). Nothing was replenished.
+- *Tests* (`tests/test_investigation.py`, offline): upper-bound reservation and settlement; refusal before exceeding; ambiguous vs definitive charges; concurrent reservations (8 threads, exactly 3 of 300 fit 1,000); unsettled reservations survive a restart and are charged by `settle-stale`; job cleanup leaves the ledger intact; test ledgers isolated from each other; live-ledger rows cannot be reset, deleted, re-purposed or truncated; legacy row frozen; a live ledger in the job database is refused; a live worker without a ledger refuses to start; an unreachable ledger fails closed with 0 provider calls; carry-over is explicit, once only and read-only on its source.
+
+**2. Evaluation set and runner** (`evaluation/`, docs/EVALUATION.md). 13 synthetic scenarios across 8 categories and 24 retrieval queries (6 paraphrase groups plus 5 with no relevant guidance), written separately from the development examples (a test checks no query repeats a development query). Labels and patterns are by one author; not independent annotation.
+
+**3. Results** (`./scripts/run_evaluation.sh`, report `artifacts/evaluation/20261129T232953Z-fake/`, fake provider):
+
+| Layer | Result | What it shows |
+|---|---|---|
+| Workflow, scenarios | 13/13 submitted completed; every check passed (required tools 13/13, required evidence 13/13, indicator states 7/7, late rows 1/1, guidance 1/1, case unchanged under injection 2/2); completion rate 1.00 | The pipeline gathers the expected evidence and handles the scenario data correctly. **Fake provider: workflow only.** |
+| Workflow, failure injection | 8/8 as expected: timeouts → `PROVIDER_TIMEOUT_RETRIES_EXHAUSTED`; malformed output → `MALFORMED_MODEL_OUTPUT`; invalid final JSON → `INVALID_FINAL_OUTPUT`; unsupported citation → `INVALID_EVIDENCE_REFERENCES`; budget exhausted and ledger unavailable → failed with 0 provider calls; tenant isolation (404); incompatible worker leaves the job queued with 0 attempts | Failure handling, budget enforcement and isolation |
+| Answers (deterministic proxies) | all checks passed (citations 13/13, money 13/13, exact JPY/KWD amounts 2/2, no unsupported claims 13/13, ...) | Only that the fake script's output satisfies the checks. **Not LLM quality.** Unit tests show each check fails on bad answers (fraud assertions, misread minor units, unknown citations, missing sections) |
+| Retrieval, held-out | recall@1 0.63, recall@3 0.68, MRR@5 0.69 over 19 queries; by group hit@3: case handling 4/4, takeover 3/3, legitimate 3/3, velocity 2/3, high value 1/3, **model scores 0/3** | The lexical hashed-vector retriever handles shared wording but misses paraphrases |
+| Retrieval, development set (not held-out) | recall@3 1.00, MRR 0.95 | The Phase 4 sanity check overstated retrieval quality |
+| No-relevant queries | top scores 0.08–0.18 vs relevant hits ≥ 0.16 (median 0.25) | No score threshold cleanly separates them; the retriever always returns k chunks |
+
+Scenario runs took 2.8 s for 13 (mean 0.14 s wall each, fake provider, in-process): a harness timing, not a performance measurement.
+
+**4. Monitoring** (`observability/metrics.py`, `monitoring/`, compose profile `monitoring`). Metrics listeners start only with `METRICS_PORT`; default startup is unchanged (`db`, `api`, no listener). Prometheus v3.16.0 and Grafana 13.3.2 bind to localhost; Grafana is read-only (anonymous viewer, no login). The provisioned dashboard has 28 panels.
+
+Controlled check (`./scripts/monitoring_check.sh`, report `artifacts/monitoring/20261129T232723Z/`, isolated containers against `risklens_test`, fake provider, about 2 minutes):
+- Known traffic was reflected exactly: 24 new decisions (16 allow, 4 review, 4 block, all `unavailable/MODEL_NOT_CONFIGURED`), HTTP 401 ×3, 404 ×2, 422 ×2 by route template, 24 pending `transaction.decided` outbox events (no publisher), 4 fake jobs completed (`provider_class="fake"`), the deliberately version-mismatched job refused once and reported as 1 waiting mismatch, 18 fake provider calls with tokens labelled `estimated` (33,647 in / 2,153 out) in both worker counters and database gauges, live tokens 0, no live-ledger series (no live worker).
+- Labels: 254 series, 39 metric names, 51 distinct label values; 0 UUID-like values, 0 keys or merchant IDs.
+- Means for this short run (not benchmarks): HTTP 6–36 ms by route, fake job execution 0.23 s, queue wait 0.21 s (investigations) / 0.36 s (question). Rate-based p95 panels were NaN or sparse after a two-minute run.
+- Tests (`tests/test_metrics.py`): route templates and no IDs in labels after real API traffic; replays not counted as decisions; database gauges for backlog and waiting mismatches; fake tokens never reported as live; ledger gauges by basis and when unreachable; consumer-lag arithmetic. The real-Kafka publisher test asserts the publication counter.
+- Not exercised in the controlled check: consumer lag and publication failures with a real Kafka (lag is unit-tested; the publication counter is checked in the streaming integration test), and live-ledger gauges with a live worker.
+
+**Verification.** Frontend: typecheck, lint, 35 tests, build passed. Backend focused suites passed (investigation 55 + 1 skipped live test, evaluation 16, metrics 7, dashboard and API). Full backend suite in the local CI replica (fresh pgvector PostgreSQL, Kafka, Redis): `ruff check .` clean; **220 passed, 1 skipped** (the intentionally disabled paid live test), 0 warnings, 253 s. GitHub Actions has not run it. Dashboard browser journeys (`scripts/dashboard_e2e.sh`): 3 passed. Development database checksums (24,295 transactions, 452 cases, 5 jobs, 24,312 audit records, ledger row 0/0) identical before and after migration 008, the image rebuilds and the API/worker recreation; the API is still rules-only with PostgreSQL features and no shadow, metrics off; the worker is still `fake`.
+
+**Phase 6 gaps.** Not done: the fixed evidence-plus-summary baseline vs ReAct comparison; tracing; any live-model evaluation (the runner is ready and disabled by default); hybrid retrieval or reranking (the held-out result suggests it may help; not justified by a measured comparison yet); long load tests (deliberately not run on the shared Docker VM). Evaluation checks are deterministic proxies by one author; no LLM judge or independent annotation.
+
 ## Phase 5 results (2026-11-29)
 
 **What was built.**
@@ -192,7 +386,7 @@ A manual walkthrough of the dashboard on the development data found the issues b
 - `risklens` (development): 0 reserved / 0 charged. No live call has ever run against it; this is the "0/0" above.
 - `risklens_test`: 0 reserved / **38,851 charged**, last updated 2026-11-29 07:40 UTC (live run 2), unchanged since. This is the Phase 4 live-test accounting (22,384 + 16,467; 46,149 of the 85,000 budget remaining). It was neither reset nor reconstructed.
 - The per-call `provider_calls` rows and the two live jobs no longer exist in `risklens_test`: the live test runs inside the shared test fixture, whose teardown deletes its merchants' jobs and provider calls. The run details survive in the two git-ignored reports in `artifacts/live-runs/` (their ledger snapshots read 22,384 and 38,851 charged), and the aggregate survives in the ledger row.
-- *Risk.* The budget tests' `budget_row` fixture zeroes the singleton `risklens_test` ledger for each test and restores it afterwards. Focused Phase 5 runs included those tests against `risklens_test`, and the ledger still reads 38,851. A test process killed mid-test could leave it at zero, however. Full-suite runs in this phase used the disposable CI replica, not `risklens_test`. Not changed in Phase 5.
+- *Risk.* The budget tests' `budget_row` fixture zeroes the singleton `risklens_test` ledger for each test and restores it afterwards. Focused Phase 5 runs included those tests against `risklens_test`, and the ledger still reads 38,851. A test process killed mid-test could leave it at zero, however. Full-suite runs in this phase used the disposable CI replica, not `risklens_test`. Not changed in Phase 5. *Resolved in Phase 6:* the fixture was removed, tests use separate test ledgers, and the row is frozen by migration 008 (see Phase 6 results).
 
 **Still open (Phase 5 limitations).**
 1. **Individual analyst accounts and roles are pending.** Sign-in is a local-development merchant API key held in browser memory; actions are attributed to the merchant key, never to a person.
@@ -586,6 +780,10 @@ Each replay writes `artifacts/replays/<run_id>/summary.json`. Repeat runs give i
 No evaluation benchmark, telemetry stack or AWS deployment exists yet.
 
 ## Next action
+
+Review the live comparison result (one pair, not comparable: ReAct was stopped by the budget). 18,452 of the 85,000 cumulative tokens remain, which is below one ReAct investigation's measured peak need, so no further live run fits without a budget decision by you. Diagnostics preservation and report wording are fixed; any future live run needs a new freeze (`live_comparison_v2`) and plan, and a budget decision by you. Then decide on analyst authentication and roles before any shared use.
+
+Earlier note (Phase 5):
 
 Review Phase 5 (dashboard and docs), then decide on analyst authentication and roles before any shared use. Any further live investigation still needs your explicit authorization and a rebuild of the `live-investigation-test` image.
 

@@ -104,7 +104,8 @@ docker compose --profile investigation stop investigation-worker
 - **Before every live request, including each retry,** the worker reserves an upper bound: UTF-8 bytes of the messages and tool definitions × 1.10, + 8 per message + 256, + `max_completion_tokens`.
   - No token is shorter than one byte, so this bound covers the input.
   - `max_completion_tokens` caps visible output **and** reasoning tokens.
-- **Reservations are atomic.** They are taken under a row lock on `live_token_budget`, so concurrent jobs and workers cannot spend the same budget.
+- **Where the accounting lives (Phase 6).** In a separate ledger database, `risklens_ledger` (`LIVE_LEDGER_DATABASE_URL`), not in the job database. Test fixtures clean up jobs and provider calls in `risklens_test`; they never connect to the ledger database. Live-ledger rows cannot be deleted, truncated or reset, and `charged_tokens` cannot decrease (database triggers in `migrations_ledger/`). A live worker refuses to start without a ledger, and if the ledger is unreachable no paid request is made (`LIVE_LEDGER_UNAVAILABLE`). The old singleton `live_token_budget` row is frozen by migration 008.
+- **Reservations are atomic.** They are taken under a row lock on the ledger account, so concurrent jobs and workers cannot spend the same budget.
 - **After the request, the reservation is replaced by a charge:**
 
   | Outcome | Charge |
@@ -113,14 +114,67 @@ docker compose --profile investigation stop investigation-worker
   | `rate_limited`, `auth`, `bad_request` | 0 (the provider refused the request) |
   | Timeouts, connection errors, 5xx, unexpected errors, success without usage | the full reservation (the request may have been processed and billed) |
 
-- **Worker restarts.** The ledger is in PostgreSQL. A reservation left by a crashed worker stays counted (`settled = false`). `python -m investigation.budget settle-stale` turns old ones into charges and never frees budget.
-- Check the state with `docker compose run --rm --no-deps api python -m investigation.budget status`.
+- **Worker restarts.** A reservation left by a crashed worker stays counted (`ledger_calls.settled = false`). `python -m investigation.budget settle-stale` turns old ones into charges and never frees budget.
+- **Budget and history.** `INVESTIGATION_LIVE_TOKEN_BUDGET` limits charged + reserved tokens over the ledger's **whole history**, including the historical carry-over. The `openai-live` ledger starts with the Phase 4 spending (38,851 tokens) recorded as one explicit `historical_carryover` adjustment, so with the last authorized cumulative budget of 85,000, 46,149 tokens remain. Raising the limit is a deliberate decision; nothing resets it.
+- **Status** (charged tokens split into reported usage, conservative full-reservation charges and historical carry-over):
+
+```sh
+LEDGER='env LIVE_LEDGER_DATABASE_URL="$(python -c "import os; from psycopg.conninfo import make_conninfo; print(make_conninfo(os.environ[\"DATABASE_URL\"], dbname=\"risklens_ledger\"))")"'
+docker compose run --rm --no-deps -T api sh -c "$LEDGER INVESTIGATION_LIVE_TOKEN_BUDGET=85000 python -m investigation.budget status"
+```
+
+- **Setting up the ledger** (already done on this machine; for a new installation):
+
+```sh
+docker compose exec db createdb -U risklens risklens_ledger
+docker compose run --rm --no-deps -T api sh -c "$LEDGER python -m investigation.budget migrate"
+# Only if an older installation charged live calls to the legacy row: preview, then record once.
+docker compose run --rm --no-deps -T api sh -c "$LEDGER INVESTIGATION_LIVE_TOKEN_BUDGET=85000 python -m investigation.budget carry-over --from-dbname risklens_test"
+docker compose run --rm --no-deps -T api sh -c "$LEDGER INVESTIGATION_LIVE_TOKEN_BUDGET=85000 python -m investigation.budget carry-over --from-dbname risklens_test --confirm"
+```
 
 Measured reservations for one five-request investigation (from a stored fake-provider run with the default limits): 7,594, 10,316, 18,343, 21,948 and 24,999 tokens. Actual usage is lower (the input sent was 68.8 KB of JSON). A 60,000-token budget therefore covers **about one investigation**, not several. The peak need is about 40,000 (tokens already charged plus the final reservation), and the worst case if every call ended ambiguously is 83,200, so the budget stops the run first.
 
 **Maximum spend for a budget B** is at most B × max(input price, output price) per token, because the budget caps the tokens that can be charged. For B = 60,000 and a model priced at $1 / $5 per 1M input / output tokens, the cap is $0.30; a typical completed run would use roughly 20,000–26,000 tokens (about $0.03–0.06 at those prices). Use the actual prices of the model you choose.
 
-### Live investigation test (opt-in, paid; not run yet)
+### Live strategy comparison (opt-in, paid; run once on 2026-12-01, not comparable)
+
+Runs the baseline and then the ReAct agent on one frozen synthetic case with the OpenAI provider.
+
+**Provider calls, repairs and retries** (current limits; `investigation_*` settings):
+
+| | Baseline | ReAct (investigation) |
+|---|---|---|
+| Initial requests | 1 summary request after the fixed evidence plan | 1 per round; the model picks tools round by round (6 and 5 requests in the two Phase 4 live runs; 5 in the offline replay) |
+| Rounds (each round = one answered request) | at most 3 = 1 + 2 repairs | at most 8, repair rounds included (questions: 5) |
+| Invalid-output repairs | at most 2 per job (`MAX_REPAIRS`): a rejected or truncated submission gets one more round with the rejection message | same, within the 8 rounds |
+| Transport retries | per request, up to 2 retries (3 attempts) for transient errors only (`timeout`, `rate_limited`, `unavailable`), backoff 1 s then 2 s, never past the 180 s job limit; `auth`, `bad_request` and other errors fail at once | same |
+| Most requests possible | 3 rounds x 3 attempts = 9 | 8 x 3 = 24 |
+| Other caps | 1,200 output tokens per request, 6,000 output and 80,000 input tokens per job (checked before each round), 12 tool calls (ReAct) | same |
+
+Every attempt reserves its own upper bound in the live ledger before it is sent. Charges: reported usage for answered requests, the **full reservation** for timeouts, `unavailable` and other ambiguous outcomes, 0 for `rate_limited`, `auth` and `bad_request`. A reservation that would take charged + reserved past `INVESTIGATION_LIVE_TOKEN_BUDGET` (cumulative; 38,851 already charged) is refused before anything is sent, and that run ends `LIVE_TOKEN_BUDGET_EXHAUSTED`.
+
+**Freeze, check, plan (no provider calls):**
+
+```sh
+./scripts/live_plan.sh freeze --scenario susp-new-category-high-amount --model gpt-5.4-mini-2026-03-17 \
+  --input-usd-per-mtok 0.75 --output-usd-per-mtok 4.50 --cap 85000 --charged 38851   # writes evaluation/live_comparison_v1.json
+./scripts/live_plan.sh check    # current configuration vs the manifest
+./scripts/live_plan.sh plan     # offline reservation plan -> artifacts/evaluation/live-plan-<timestamp>/plan.md
+```
+
+`freeze` writes the next `evaluation/live_comparison_v<N>.json` and never overwrites an earlier one (v1 is the record of the 2026-12-01 run); `check`, `plan` and the live runner use the newest. The manifest freezes the scenario (and its hash), model, prices, both strategies' agent and prompt versions and prompt hashes, tool and result schemas, retrieval index and corpus hash, the limits above, the hashes of the scenarios, checks, runner and planner, the cap and the ledger state. Any code or configuration change makes `check` fail; re-freeze and re-plan deliberately.
+
+**Run (only after explicit authorization):**
+
+```sh
+docker compose --profile live-test build live-evaluation
+docker compose --profile live-test run --rm live-evaluation
+```
+
+The runner refuses before creating any provider unless the run is exactly the frozen one: layer `comparison` only, the frozen scenario, model, prices, versions, hashes, limits and cap, and the live ledger still at the frozen charged total with nothing reserved. The report classifies each run (`completed`, `insufficient_evidence`, `model_output_rejected`, `execution_limit`, `provider_or_infrastructure_failure`, `stopped_by_live_budget_or_ledger`); a pair with a budget/ledger stop or a provider/infrastructure failure is **not comparable** and is excluded from the comparative metrics. Each run's evidence snapshot, result, usage and ledger calls are written to `snapshots/<scenario>__<strategy>.json`, and its diagnostics (action log, tool arguments, rejections, finish reasons, per-call usage) to `diagnostics/`, in the report directory, before the harness cleans up; if an export fails, the run's rows are kept for recovery.
+
+### Live investigation test (opt-in, paid; two runs in Phase 4, none since)
 
 The only components that read `.env.openai` are the investigation worker and the one-off `live-investigation-test` runner. The API service never receives the key, and the runner refuses to start if the file is missing.
 
@@ -130,7 +184,8 @@ cat > .env.openai <<'CONF'
 OPENAI_API_KEY=<your key>
 OPENAI_MODEL=<model ID>
 OPENAI_LIVE_ENABLED=true
-INVESTIGATION_LIVE_TOKEN_BUDGET=60000
+INVESTIGATION_LIVE_TOKEN_BUDGET=85000   # cumulative, including the 38,851 already charged
+LIVE_LEDGER_DATABASE_URL=<DATABASE_URL with dbname=risklens_ledger>   # optional for the test runner (derived automatically)
 OPENAI_INPUT_USD_PER_MTOK=<input price>
 OPENAI_OUTPUT_USD_PER_MTOK=<output price>
 CONF
@@ -141,14 +196,44 @@ docker compose --profile live-test build live-investigation-test
 docker run --rm --entrypoint python risklens-live-investigation-test -c "from investigation.versions import AGENT_VERSION; from investigation.prompts import PROMPT_VERSION; from investigation.tools import TOOL_SCHEMA_VERSION; print(AGENT_VERSION, PROMPT_VERSION, TOOL_SCHEMA_VERSION)"
 # 3. Run exactly one investigation on a synthetic case in the risklens_test database:
 docker compose --profile live-test run --rm live-investigation-test
-# 4. Inspect the ledger the live test charged (it runs in the risklens_test database):
-docker compose exec -T db psql -U risklens -d risklens_test -c "SELECT reserved_tokens, charged_tokens FROM live_token_budget"
+# 4. Inspect the live ledger (separate database; survives test cleanup):
+docker compose exec -T db psql -U risklens -d risklens_ledger -c "SELECT ledger_id, reserved_tokens, charged_tokens FROM ledger_accounts" -c "SELECT id, outcome, reserved_tokens, charged_tokens, settled FROM ledger_calls ORDER BY id DESC LIMIT 10"
 ```
 
 The test passes when the run ends `completed` or `incomplete` with live usage recorded. A pass shows the live loop and validation work, not answer quality. With reasoning models, 1,200 output tokens per call may be too few. Raising `INVESTIGATION_MAX_OUTPUT_TOKENS_PER_CALL` raises every reservation by the same amount.
 
 
 **Credentials.** `OPENAI_API_KEY` goes only in the git-ignored `.env.openai`, which only the investigation worker loads. The API container never receives it. Settings store it as a secret value that is never printed. LangSmith tracing is pinned off (`LANGSMITH_TRACING=false`).
+
+## Monitoring (Phase 6, optional)
+
+Metrics are off by default. Each RiskLens process serves Prometheus metrics on its own port when `METRICS_PORT` is set; the port is reachable only on the Compose network. Prometheus (127.0.0.1:9090) and Grafana (127.0.0.1:3000, read-only anonymous viewer, no login) run only with the `monitoring` profile.
+
+```sh
+METRICS_PORT=9100 docker compose up -d --wait api
+METRICS_PORT=9100 INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build investigation-worker
+METRICS_PORT=9100 docker compose --profile streaming up -d --build publisher case-consumer feature-worker   # optional
+docker compose --profile monitoring up -d prometheus grafana jaeger
+# Grafana: http://127.0.0.1:3000 (dashboard "RiskLens operations"); Prometheus: http://127.0.0.1:9090/targets
+# Optional tracing: add RISKLENS_TRACING=otlp to the api and worker commands above; Jaeger UI: http://127.0.0.1:16686
+
+# Turn it off again. Every service started with METRICS_PORT (or RISKLENS_TRACING) keeps its listener until
+# it is itself recreated without it; recreating only the API leaves the worker exporting (verified).
+docker compose --profile monitoring stop prometheus grafana jaeger
+docker compose up -d --wait api
+INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d investigation-worker   # your usual provider
+docker compose --profile streaming up -d publisher case-consumer feature-worker                  # only if you started them
+```
+
+Compose recreates a service when its environment changes, so running the normal start command without `METRICS_PORT` is enough; `docker compose ps` and `docker inspect <container>` show the effective `METRICS_PORT`.
+
+- **What the numbers are.** Counters and histograms are per process since it started. Outbox, job, queue-age, version-mismatch and per-call token gauges are read from the job database at scrape time. Live-ledger gauges come only from a worker running a live provider.
+- **Tokens and cost.** Fake-provider tokens are estimates (`basis="estimated"`, `provider_class="fake"`). Live usage is `basis="reported"`. The ledger splits charges into reported usage, conservative charges and historical carry-over. `risklens_investigation_estimated_cost_usd` appears only when prices are configured and is an estimate, not a bill.
+- **Labels** are bounded: route templates, status classes, decision, model status, reason codes, provider class, event type, consumer name. Never merchant, account, case, job or transaction IDs, keys or prompt text. `scripts/monitoring_check.sh` checks this on a live scrape.
+- **Rate-based percentiles** need traffic across several scrapes; after a short burst they can be empty or NaN. Use the mean (sum/count) panels for short runs.
+- **Tracing (optional).** Start the API and worker with `RISKLENS_TRACING=otlp` (endpoint `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://jaeger:4318`) and `docker compose --profile monitoring up -d jaeger`; open http://127.0.0.1:16686 and pick service `risklens-investigation-worker`. A trace runs from the API request through job creation into the worker (tools, retrieval, provider calls, validation). RiskLens spans pass an attribute allow-list (IDs, reason codes, counts). FastAPI also creates HTTP spans automatically; a sanitizing span processor rebuilds every span before export, keeping only allow-listed attributes, so the concrete `url.path` (which contains case and job IDs), query strings, client addresses, user agents and span events are dropped and the route template remains (`http.route` and the span name). Correlation IDs appear only as `job.id` and `case.id` attributes.
+- **Controlled check (isolated, fake provider):** `./scripts/monitoring_check.sh` starts its own API, worker, Prometheus, Grafana and Jaeger against `risklens_test`, drives known traffic (including a traced `PROVIDER_DISABLED` failure), checks metric labels and trace attributes, screenshots the dashboard and writes `artifacts/monitoring/<timestamp>/`. It does not touch the development database or running services.
+- **Troubleshooting.** A target is down when its service runs without `METRICS_PORT=9100`. `risklens_metrics_database_up 0` means the API could not read the job database for gauges (requests are unaffected).
 
 ## Analyst dashboard (Phase 5)
 
