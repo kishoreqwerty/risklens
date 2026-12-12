@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,48 @@ def isolated_model_environment(monkeypatch):
 
     for name in [name for name in os.environ if name.startswith(("MODEL_", "DEV_MERCHANT_"))]:
         monkeypatch.delenv(name)
+
+
+class PooledConnectionProxy:
+    """Wraps one real borrow from the API's connection pool so a test can intercept execute().
+
+    Entering and leaving delegate to the pool's own context manager, so commit, rollback and the
+    return to the pool happen exactly as in the application.
+    """
+
+    def __init__(self, borrow):
+        self._borrow = borrow()
+
+    def __enter__(self):
+        self.connection = self._borrow.__enter__()
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        return self._borrow.__exit__(kind, value, traceback)
+
+    def execute(self, query, *args, **kwargs):
+        return self.connection.execute(query, *args, **kwargs)
+
+    def __getattr__(self, name):  # transaction(), commit(), info, ...
+        return getattr(self.connection, name)
+
+
+@pytest.fixture
+def pooled_connections(monkeypatch):
+    """Route a test client's database borrows through a factory (fault injection for pooled requests).
+
+    route(client, factory): every pool.connection() call in that app becomes factory(borrow), where
+    borrow() returns the real pooled context manager. route() returns the original method for direct
+    borrows. Proxy is the base class above.
+    """
+
+    def route(client, factory):
+        pool = client.app.state.db_pool
+        real = pool.connection
+        monkeypatch.setattr(pool, "connection", lambda *args, **kwargs: factory(lambda: real(*args, **kwargs)))
+        return real
+
+    return SimpleNamespace(route=route, Proxy=PooledConnectionProxy)
 
 
 def make_bundle(directory, version, seed=0):

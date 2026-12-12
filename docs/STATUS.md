@@ -1,6 +1,6 @@
 # Current implementation status
 
-Updated 2026-12-01.
+Updated 2026-12-12.
 
 ## Current phase
 
@@ -116,6 +116,44 @@ How to read the table:
 
 **Jobs:** 10 cases, each requested twice concurrently while the fake worker restarted. Each pair returned the same job; there was one job per case, all 10 completed after 1 attempt, and the slowest finished in 1.1 s.
 
+### 5. API connection pooling (2026-12-12, in the working tree, not committed)
+
+- **What changed:** the API borrows PostgreSQL connections from one `psycopg_pool.ConnectionPool` per process instead of opening a connection per request (`app/main.py`; `psycopg-pool==3.3.3` is now a direct dependency). The pool has a minimum of 1 and a maximum of 5 connections and waits at most 2 s for a free one. Pooled connections use the same connect timeout, `statement_timeout` and `dict_row` settings as `app.database.connect` (checked: `SHOW statement_timeout` on a pooled connection reads `5s` for the configured 5,000 ms). Every request handler and the auth dependency borrow through one `database()` helper. A request never holds two connections at once: the auth dependency returns its connection before the handler borrows. The metrics collector and command-line tools (`app.database.migrate`, `app.analysts`) still open their own connections.
+- **Lifecycle (verified):**
+  - **Startup:** the schema check runs on a pooled connection. Against a database without the schema, startup fails with `UndefinedTable` and leaves 0 connections behind (probe against the `postgres` maintenance database, read-only).
+  - **Shutdown:** the pool closes, and backends on `risklens_test` return to the pre-start count (probe: 2 pooled connections while running, 0 extra after shutdown). The pool can grow to 2 at startup because the schema check waits for the first connection.
+  - **Failed transactions:** leaving a request's connection block with an exception rolls the transaction back before the connection goes back to the pool. The pool's own fallback rollback is not needed (new test, below).
+  - **No session state:** the app sets no session-level state (`SET`, session advisory locks, `LISTEN`, autocommit changes), so a rollback fully cleans a connection for the next borrower.
+- **Pool exhausted:** when all 5 connections are held, a request waits 2 s and returns 503 (`PoolTimeout` is an `OperationalError`, which the existing 503 handler covers). Requests succeed again once connections are released (`test_case_queue_returns_503_when_pool_is_full_and_recovers`).
+- **Why 5 tests failed after the switch:** each simulated a database failure by replacing `app.main.connect`, which the handlers no longer call. The fault was therefore never injected:
+  - the race-recovery test recorded no steps (`[] == ['rolled_back', 'reread']`), in 3 parameter cases;
+  - the two rollback tests reported `DID NOT RAISE RuntimeError`.
+
+  The application was not at fault. A new fixture, `pooled_connections` (`tests/conftest.py`), routes one app's pool borrows through a wrapper around the real pooled borrow, so commit, rollback and the return to the pool are the pool's own. The tests keep their simulated faults and assertions unchanged:
+  - `test_unique_violation_recovers_only_after_rollback` (3 cases);
+  - `test_later_write_failure_rolls_back`;
+  - `test_model_writes_roll_back_together`.
+- **New regression test:** `test_failed_request_is_rolled_back_before_its_pooled_connection_is_reused`.
+  - **Setup:** a server-side error (`SELECT 1/0`) is injected after the transaction and audit inserts, which leaves the connection in a failed transaction holding uncommitted rows.
+  - **Checks:** the test borrows every pooled connection and finds the same backend back in the pool, idle and without those rows. It also checks that the pool logged no "rolling back returned connection" warning, and that a retry with the same key returns 201, not a replay, with exactly 1 row in each table.
+  - **Mutation check:** with psycopg's rollback-on-error disabled, the test fails on the warning assertion.
+- **Test race found and fixed:** `test_concurrent_edits_cannot_silently_overwrite` failed intermittently (about half of repeated runs) with psycopg `OutOfOrderTransactionNesting`. The cause was in the test fixture, not the application or the pool: both threads lazily created the same signed-in analyst on the fixture's single shared connection, so their `connection.transaction()` blocks interleaved. The fixture already had this race before pooling. A lock around the one-time sign-in fixed it; the two disposition requests still run concurrently through the API. 8 of 8 repeated runs then passed.
+- **Verification (development Compose stack, `risklens_test`, `INVESTIGATION_PROVIDER=fake`, Kafka and Redis database 15 for the streaming tests, paid test disabled):**
+  - `ruff check .`: clean.
+  - Affected tests: 7 passed.
+  - `test_api.py`, `test_api_models.py` and `test_dashboard_api.py` together: 35 passed in each of 5 repeated runs after the fix.
+  - Full backend suite after the fix: **272 passed, 1 skipped** (the paid live test) in each of 2 completed runs (75.4 s and 71.1 s).
+  - A third full run did not finish. After 54 minutes, pytest was blocked on a lock wait while holding Kafka and Redis connections and 4 client-side PostgreSQL sockets that the server no longer listed. It was stopped and its container removed. The test that hung was not identified. During that run another project's container on the same Docker host used about 6 CPUs and 4 GiB, and the host load average reached 35.
+  - Earlier, the first full run, before the fixture race was found, also gave 272 passed, 1 skipped. One full run before the fix gave 1 failed, 271 passed, 1 skipped. Its failing test was not captured; the only failure reproduced in repeated targeted runs was the fixture race above.
+  - Host load was high (1-minute load average about 20), so run times varied from 71 s to 304 s. An export of `HEAD` without pooling and the pooled tree took 58.3 s and 24.8 s, run one after the other, for `test_investigation.py` plus `test_api.py`. No speed difference is attributed to pooling.
+  - The development database and the live ledger were not touched. No paid calls.
+- **Not done:**
+  - The pool size and wait time are fixed in code (5 connections, 2 s), not configurable.
+  - There is no connection check on borrow. After a PostgreSQL restart, each stale idle connection can fail one request with 503 before the pool discards it. Previously, a new connection per request recovered at once.
+  - The metrics collector does not use the pool.
+  - Pool behaviour under sustained load and in the isolated reliability check (`scripts/reliability_check.sh`) has not been measured.
+  - The running development API container still runs the previous image until it is rebuilt.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -128,7 +166,7 @@ How to read the table:
 ### Remaining Phase 7 gaps (not done; not claimed)
 
 - **Phase 7 specification items not done:**
-  - PostgreSQL connection pooling (one connection per request);
+  - PostgreSQL connection pooling: done for the API (section 5); not configurable, no connection check on borrow, not load-tested;
   - bounded API concurrency, rate limits, request size limits and backpressure;
   - sustained or long load at higher rates, with published dispatch lateness;
   - backup/restore verification;

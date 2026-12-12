@@ -1,7 +1,9 @@
 """Phase 5 dashboard endpoints against real PostgreSQL: queue, overview, evidence, dispositions."""
 
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -64,10 +66,14 @@ def dash():
                 "X-RiskLens-Merchant": merchants[tenant], "email": email}
 
     acting = {}
+    signing_in = threading.Lock()
 
     def dispose(case_id, action, version, tenant=0):
-        if tenant not in acting:
-            acting[tenant] = analyst(tenant)
+        # Concurrent callers share one analyst; the lock keeps them from both creating it on the
+        # shared fixture connection `db` (interleaved transactions on one connection fail).
+        with signing_in:
+            if tenant not in acting:
+                acting[tenant] = analyst(tenant)
         sent = {k: v for k, v in acting[tenant].items() if k != "email"}
         return client.post(f"/v1/cases/{case_id}/disposition", headers=sent,
                            json={"action": action, "expected_version": version})
@@ -89,6 +95,21 @@ def dash():
     for table in ("investigation_jobs", "review_cases", "outbox_events", "audit_records", "transactions"):
         db.execute(f"DELETE FROM {table} WHERE merchant_id = ANY(%s)", (merchants,))
     db.close()
+
+
+def test_case_queue_returns_503_when_pool_is_full_and_recovers(dash):
+    pool = dash.client.app.state.db_pool
+    headers = dash.headers()
+
+    def read_queue():
+        return dash.client.get("/v1/cases", headers=headers, params={"limit": 1})
+
+    assert read_queue().status_code == 200
+    with ExitStack() as held:
+        for _ in range(pool.max_size):
+            held.enter_context(pool.connection())
+        assert read_queue().status_code == 503
+    assert read_queue().status_code == 200
 
 
 def test_queue_filters_sorting_pagination_and_amounts(dash):

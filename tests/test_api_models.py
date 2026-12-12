@@ -284,27 +284,16 @@ def test_version_2_event_uses_prior_information_only(api):
     assert [api.count(table, tenant=1) for table in TABLES] == [1, 1, 1]
 
 
-def test_model_writes_roll_back_together(api, monkeypatch):
-    from app import main
-
+def test_model_writes_roll_back_together(api, pooled_connections):
     client = api.make()
-    real_connect = main.connect
 
-    class FailingConnection:
-        def __enter__(self):
-            self.connection = real_connect(api.base)
-            self.connection.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self.connection.__exit__(*args)
-
+    class FailingConnection(pooled_connections.Proxy):
         def execute(self, query, *args):
             if "INSERT INTO outbox_events" in query:
                 raise RuntimeError("injected outbox write failure")
             return self.connection.execute(query, *args)
 
-    monkeypatch.setattr(main, "connect", lambda settings: FailingConnection())
+    pooled_connections.route(client, FailingConnection)
     with pytest.raises(RuntimeError, match="injected"):
         api.post(client, transaction(90000))
     assert [api.count(table) for table in TABLES] == [0, 0, 0]

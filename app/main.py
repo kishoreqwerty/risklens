@@ -12,7 +12,9 @@ import httpx
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 from app import auth as authz
 from app import cases
@@ -58,13 +60,31 @@ def create_app(settings: Settings | None = None):
 
     @asynccontextmanager
     async def lifespan(app):
-        # Explicit migration command owns DDL. Fail startup on missing schema.
-        with connect(settings) as connection:
-            connection.execute("SELECT id FROM transactions LIMIT 0")
-        # Metrics listener on a separate port, only when METRICS_PORT is set (Phase 6).
-        if obs.start_server_from_env():
-            obs.register_once("database", obs.DatabaseCollector(lambda: connect(settings), execution_versions()))
-        yield
+        pool = ConnectionPool(
+            conninfo=settings.database_url,
+            kwargs={
+                "connect_timeout": settings.db_connect_timeout,
+                "options": f"-c statement_timeout={settings.db_statement_timeout_ms}",
+                "row_factory": dict_row,
+            },
+            min_size=1,
+            max_size=5,
+            timeout=2.0,
+            open=False,
+        )
+        try:
+            pool.open()
+            with pool.connection() as connection:
+                connection.execute("SELECT id FROM transactions LIMIT 0")
+            app.state.db_pool = pool
+            if obs.start_server_from_env():
+                obs.register_once(
+                    "database",
+                    obs.DatabaseCollector(lambda: connect(settings), execution_versions()),
+                )
+            yield
+        finally:
+            pool.close()
 
     app = FastAPI(title="RiskLens", version="0.3.0", lifespan=lifespan)
 
@@ -90,7 +110,7 @@ def create_app(settings: Settings | None = None):
     # Authentication and permissions (app/auth.py): merchant API keys are service credentials;
     # analysts sign in through OpenID Connect and act with a per-merchant role.
     def database():
-        return connect(settings)
+        return app.state.db_pool.connection()
 
     def principal_for(permission: str):
         return authz.require(permission, settings, database)
@@ -121,7 +141,7 @@ def create_app(settings: Settings | None = None):
         """Redirect to the identity provider. 503 when analyst sign-in is not configured."""
         try:
             client = oidc()
-            with connect(settings) as connection:
+            with database() as connection:
                 url, state = client.login_url(connection, return_to)
         except SignInError as error:
             raise HTTPException(503, {"code": error.code, "message": "Analyst sign-in is not configured"}) from error
@@ -142,7 +162,7 @@ def create_app(settings: Settings | None = None):
             log.warning("Analyst sign-in refused: state not started in this browser")
             return RedirectResponse("/?sign_in_error=INVALID_STATE", status_code=302)
         try:
-            with connect(settings) as connection:
+            with database() as connection:
                 identity, return_to = oidc().finish(connection, code, state)
                 token, _ = authz.create_session(connection, settings, **identity)
         except SignInError as failure:
@@ -161,7 +181,7 @@ def create_app(settings: Settings | None = None):
         """Revoke the session (CSRF token required when a session exists) and clear the cookie."""
         token = request.cookies.get(settings.session_cookie_name)
         if token:
-            with connect(settings) as connection:
+            with database() as connection:
                 session = authz.load_session(connection, settings, token)
                 if session is not None:
                     sent = request.headers.get(authz.CSRF_HEADER, "")
@@ -186,7 +206,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/health/ready")
     def ready():
-        with connect(settings) as connection:
+        with database() as connection:
             connection.execute("SELECT id FROM transactions LIMIT 0")
         return {"status": "ready"}
 
@@ -214,7 +234,7 @@ def create_app(settings: Settings | None = None):
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         try:
-            with connect(settings) as connection:
+            with database() as connection:
                 # A retry returns the stored decision without re-scoring, so a model
                 # change after the first attempt never alters the original result.
                 stored = replay(connection, merchant_id, idempotency_key, fingerprint, response)
@@ -297,7 +317,7 @@ def create_app(settings: Settings | None = None):
             # re-read by merchant_id + idempotency_key in a new transaction: a matching
             # payload replays, a changed payload is 409, no row means a genuine
             # external_id duplicate under a different key (409).
-            with connect(settings) as connection:
+            with database() as connection:
                 replayed = replay(connection, merchant_id, idempotency_key, fingerprint, response)
             if replayed is not None:
                 return replayed
@@ -305,7 +325,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/transactions/{transaction_id}", response_model=Decision)
     def get_transaction(transaction_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("transactions:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             record = connection.execute(
                 "SELECT decision FROM transactions WHERE id=%s AND merchant_id=%s",
                 (transaction_id, merchant_id),
@@ -320,7 +340,7 @@ def create_app(settings: Settings | None = None):
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     ):
-        with connect(settings) as connection:
+        with database() as connection:
             rows = connection.execute(
                 "SELECT decision FROM transactions WHERE merchant_id=%s "
                 "ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s",
@@ -349,7 +369,7 @@ def create_app(settings: Settings | None = None):
         unsafe requests and the session's expiry. 401 when not signed in or the session expired."""
         token = request.cookies.get(settings.session_cookie_name)
         if token and not request.headers.get("X-API-Key"):
-            with connect(settings) as connection:
+            with database() as connection:
                 session = authz.load_session(connection, settings, token)
                 if session is None:
                     raise HTTPException(401, {"code": "SESSION_EXPIRED", "message": "Session expired or signed out"})
@@ -371,7 +391,7 @@ def create_app(settings: Settings | None = None):
         end: Annotated[datetime | None, Query(alias="to")] = None,
     ):
         """Merchant-scoped counts from stored rows; the range applies to decision time."""
-        with connect(settings) as connection:
+        with database() as connection:
             return cases.overview(connection, merchant_id, start, end)
 
     @app.get("/v1/transaction-summaries", response_model=list[TransactionSummary])
@@ -383,7 +403,7 @@ def create_app(settings: Settings | None = None):
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     ):
         # Read-only dashboard view; GET /v1/transactions keeps returning the stored Decision objects.
-        with connect(settings) as connection:
+        with database() as connection:
             rows, total = cases.list_transactions(connection, merchant_id, decision=decision, limit=limit,
                                                   offset=offset)
         response.headers["X-Total-Count"] = str(total)
@@ -403,7 +423,7 @@ def create_app(settings: Settings | None = None):
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     ):
-        with connect(settings) as connection:
+        with database() as connection:
             rows, total = cases.list_cases(connection, merchant_id, status=status, decision=decision,
                                            disposition=disposition, investigation=investigation, sort=sort,
                                            limit=limit, offset=offset)
@@ -412,7 +432,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/cases/{case_id}", response_model=CaseView)
     def get_case(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             row = cases.get_case(connection, merchant_id, case_id)
         if row is None:
             raise HTTPException(404, "Case not found")
@@ -422,7 +442,7 @@ def create_app(settings: Settings | None = None):
     def get_case_evidence(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         """The same read-only evidence the investigation tools return, scoped to this merchant.
         decision_time items were stored with the decision; retrieved_now items are read now."""
-        with connect(settings) as connection:
+        with database() as connection:
             owned_case(connection, merchant_id, case_id)
             with connection.transaction():
                 connection.execute("SET TRANSACTION READ ONLY")
@@ -435,7 +455,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/cases/{case_id}/history")
     def get_case_history(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             records = cases.history(connection, merchant_id, case_id)
         if records is None:
             raise HTTPException(404, "Case not found")
@@ -445,7 +465,7 @@ def create_app(settings: Settings | None = None):
     def set_disposition(case_id: UUID, body: DispositionRequest,
                         principal: Annotated[authz.Principal, Depends(principal_for("cases:dispose"))]):
         merchant_id = principal.merchant_id
-        with connect(settings) as connection:
+        with database() as connection:
             try:
                 row = cases.apply_disposition(connection, merchant_id, case_id, body.action, body.expected_version,
                                               body.note, actor=principal.actor(), actor_label=principal.label())
@@ -460,20 +480,20 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/cases/{case_id}/investigations", response_model=list[InvestigationView])
     def list_investigations(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             owned_case(connection, merchant_id, case_id)
             return [job_view(r) for r in jobs.list_jobs(connection, merchant_id, case_id, "investigation")]
 
     @app.get("/v1/cases/{case_id}/questions", response_model=list[InvestigationView])
     def list_questions(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             owned_case(connection, merchant_id, case_id)
             return [job_view(r) for r in jobs.list_jobs(connection, merchant_id, case_id, "question")]
 
     @app.get("/v1/cases/{case_id}/jobs/{job_id}/evidence")
     def get_job_evidence(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         """Evidence exactly as the run's tools returned it (snapshot stored when the job finished)."""
-        with connect(settings) as connection:
+        with database() as connection:
             row = connection.execute(
                 "SELECT evidence_snapshot FROM investigation_jobs WHERE id=%s AND merchant_id=%s AND case_id=%s",
                 (job_id, merchant_id, case_id)).fetchone()
@@ -488,7 +508,7 @@ def create_app(settings: Settings | None = None):
     def start_investigation(case_id: UUID, response: Response,
                             principal: Annotated[authz.Principal, Depends(principal_for("jobs:start"))]):
         merchant_id = principal.merchant_id
-        with connect(settings) as connection:
+        with database() as connection:
             case = owned_case(connection, merchant_id, case_id)
             row, created = jobs.create_job(connection, merchant_id, case, "investigation",
                                            jobs.investigation_dedup_key(case_id), None, actor=principal.actor())
@@ -498,7 +518,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/cases/{case_id}/investigations/{job_id}", response_model=InvestigationView)
     def get_investigation(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             row = jobs.get_job(connection, merchant_id, case_id, job_id, "investigation")
         if row is None:
             raise HTTPException(404, "Investigation not found")
@@ -513,7 +533,7 @@ def create_app(settings: Settings | None = None):
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")],
     ):
         merchant_id = principal.merchant_id
-        with connect(settings) as connection:
+        with database() as connection:
             case = owned_case(connection, merchant_id, case_id)
             try:
                 row, created = jobs.create_job(connection, merchant_id, case, "question",
@@ -527,7 +547,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/cases/{case_id}/questions/{job_id}", response_model=InvestigationView)
     def get_question(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
-        with connect(settings) as connection:
+        with database() as connection:
             row = jobs.get_job(connection, merchant_id, case_id, job_id, "question")
         if row is None:
             raise HTTPException(404, "Question not found")
