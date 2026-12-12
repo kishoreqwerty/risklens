@@ -1,19 +1,35 @@
+import { readFileSync } from "node:fs";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 
-// Required: E2E_KEY_A and E2E_KEY_B (two merchants seeded with synthetic data),
-// E2E_API_URL (the backend the dashboard proxies to). Keys are never logged.
+// Required: E2E_KEY_A and E2E_KEY_B (service keys of two merchants seeded with synthetic data, used only
+// to read reference data through the API), E2E_ANALYSTS_FILE (generated Dex analysts, mode 600) and
+// E2E_API_URL (the backend the dashboard proxies to). Keys and passwords are never logged.
 const KEY_A = process.env.E2E_KEY_A ?? "";
 const KEY_B = process.env.E2E_KEY_B ?? "";
 const API = process.env.E2E_API_URL ?? "http://127.0.0.1:8001";
 const SHOTS = process.env.E2E_SHOTS_DIR ?? "e2e/screenshots";
+const ANALYSTS_FILE = process.env.E2E_ANALYSTS_FILE ?? "";
 
-test.skip(!KEY_A || !KEY_B, "Set E2E_KEY_A and E2E_KEY_B to run the dashboard journey");
+test.skip(!KEY_A || !KEY_B || !ANALYSTS_FILE, "Run through scripts/dashboard_e2e.sh (needs keys and generated analysts)");
 
-async function signIn(page: Page, key: string) {
-  await page.goto("/");
-  await page.getByLabel("Merchant API key").fill(key);
+type Analyst = { email: string; password: string; merchant: string; role: string };
+function analysts(): Record<string, Analyst> {
+  const rows = readFileSync(ANALYSTS_FILE, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+  return Object.fromEntries(rows.map((l) => {
+    const [email, password, merchant, role] = l.split("\t");
+    return [email.split("@")[0], { email, password, merchant, role }];
+  }));
+}
+
+/** Sign in through the identity provider's own login form, as an analyst would. */
+async function signIn(page: Page, who: "viewer-a" | "analyst-a" | "analyst-b") {
+  const analyst = analysts()[who];
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByText("Merchant:")).toBeVisible();
+  await page.locator("input[name=login]").fill(analyst.email);
+  await page.locator("input[name=password]").fill(analyst.password);
+  await page.locator("button[type=submit]").click();
+  await expect(page.getByText(analyst.email)).toBeVisible();
+  await expect(page.getByLabel("Role")).toHaveText(analyst.role);
 }
 
 async function api(request: APIRequestContext, key: string, path: string, init: { method?: string; data?: unknown } = {}) {
@@ -22,9 +38,18 @@ async function api(request: APIRequestContext, key: string, path: string, init: 
   return { status: response.status(), body: await response.json() };
 }
 
+/** A request with the browser's own session cookie (another tab of the same analyst), CSRF token included. */
+async function asBrowser(page: Page, path: string, init: { method?: string; data?: unknown } = {}) {
+  const who = await (await page.request.get("/api/v1/whoami")).json();
+  const response = await page.request.fetch(`/api${path}`, { method: init.method ?? "GET", data: init.data,
+    headers: { "X-CSRF-Token": who.csrf_token ?? "", "Content-Type": "application/json" } });
+  return { status: response.status(), body: await response.json() };
+}
+
 test("analyst journey: overview, queue, case, investigation, question, disposition, conflict", async ({ page, request }) => {
   await page.setViewportSize({ width: 1366, height: 900 });
-  await signIn(page, KEY_A);
+  await page.goto("/");
+  await signIn(page, "analyst-a");
   const overview = (await api(request, KEY_A, "/v1/overview")).body;
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
   await expect(page.locator(".stat .big").first()).toHaveText(overview.transactions.total.toLocaleString("en-US"));
@@ -107,7 +132,8 @@ test("analyst journey: overview, queue, case, investigation, question, dispositi
   await page.getByRole("button", { name: "Confirm fraud" }).click();
   await expect(page.locator(".badges")).toContainText("Confirmed fraud");
   await expect(page.locator(".badges")).toContainText("version 2");
-  const other = await api(request, KEY_A, `/v1/cases/${caseId}/disposition`, { method: "POST",
+  // The conflicting change comes from the same analyst in another tab (merchant keys cannot change cases).
+  const other = await asBrowser(page, `/v1/cases/${caseId}/disposition`, { method: "POST",
     data: { action: "escalate", expected_version: 2 } });
   expect(other.status).toBe(200);
   await page.getByRole("button", { name: "False positive" }).click();
@@ -118,36 +144,75 @@ test("analyst journey: overview, queue, case, investigation, question, dispositi
   const timeline = page.locator(".timeline");
   await expect(timeline).toContainText(`Note: ${note}`);
   await expect(timeline.locator("b")).toHaveCount(0);
-  await expect(timeline).toContainText("merchant API key");
-  await expect(timeline).toContainText("no individual analyst recorded");
+  await expect(timeline).toContainText(`By: ${analysts()["analyst-a"].email} (analyst)`);
+  await expect(timeline).not.toContainText("merchant API key");
   await expect(timeline).toContainText("No note");  // the API escalation was saved without one
   const history = (await api(request, KEY_A, `/v1/cases/${caseId}/history`)).body;
   const changes = history.filter((h: { event_type: string }) => h.event_type === "case.disposition_changed");
   expect(changes).toHaveLength(2);
   expect(changes[0].payload.note).toBe(note);  // persisted exactly as typed
+  // Every change and the investigation request name the individual analyst, not the merchant key.
+  const me = analysts()["analyst-a"].email;
+  for (const change of changes) expect(change.payload.actor).toMatchObject({ type: "analyst", email: me, role: "analyst" });
+  const requested = history.find((h: { event_type: string }) => h.event_type === "investigation.requested");
+  expect(requested.payload.requested_by).toMatchObject({ type: "analyst", email: me });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: `${SHOTS}/disposition-narrow.png`, fullPage: true });
 });
 
-test("failed investigation is shown with its reason", async ({ page, request }) => {
+test("failed investigation is shown with its reason (deep link survives sign-in)", async ({ page, request }) => {
   const failed = (await api(request, KEY_A, "/v1/cases?investigation=failed")).body;
   expect(failed.length).toBeGreaterThan(0);
-  await signIn(page, KEY_A);
   await page.goto(`/cases/${failed[0].case_id}`);
-  await page.getByLabel("Merchant API key").fill(KEY_A);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await signIn(page, "analyst-a");
+  await expect(page).toHaveURL(new RegExp(`/cases/${failed[0].case_id}$`));
   await expect(page.getByText("No investigation provider is configured")).toBeVisible();
   await expect(page.locator(".job").first()).toContainText("Failed");
   await expect(page.getByText("PROVIDER_DISABLED").first()).toBeVisible();
 });
 
-test("merchant isolation: another merchant cannot open the case", async ({ page, request }) => {
+test("merchant isolation: an analyst of another merchant cannot open the case", async ({ page, request }) => {
   const own = (await api(request, KEY_A, "/v1/cases?limit=1")).body[0];
   await page.goto(`/cases/${own.case_id}`);
-  await page.getByLabel("Merchant API key").fill(KEY_B);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await signIn(page, "analyst-b");
   await expect(page.getByRole("alert")).toContainText("Not found for this merchant");
+  const direct = await asBrowser(page, `/v1/cases/${own.case_id}/disposition`, { method: "POST",
+    data: { action: "close", expected_version: own.version } });
+  expect(direct.status).toBe(404);
+  const asOther = await page.request.get(`/api/v1/cases/${own.case_id}`, { headers: { "X-RiskLens-Merchant": analysts()["analyst-a"].merchant } });
+  expect(asOther.status()).toBe(403);  // NOT_A_MEMBER of merchant A
   await page.getByRole("link", { name: "Case queue" }).click();
   await expect(page.getByRole("heading", { name: "Case queue" })).toBeVisible();
   await expect(page.locator(`a[href="/cases/${own.case_id}"]`)).toHaveCount(0);
+});
+
+test("viewer can read but not act; the API refuses direct attempts", async ({ page, request }) => {
+  const open = (await api(request, KEY_A, "/v1/cases?decision=review&status=open&limit=1")).body[0];
+  await page.goto(`/cases/${open.case_id}`);
+  await signIn(page, "viewer-a");
+  await expect(page.getByText("Read-only role: you can review this case")).toBeVisible();
+  await expect(page.getByRole("button", { name: /investigation/i })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Ask" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Confirm fraud" })).toHaveCount(0);
+  const dispose = await asBrowser(page, `/v1/cases/${open.case_id}/disposition`, { method: "POST",
+    data: { action: "close", expected_version: open.version } });
+  expect(dispose.status).toBe(403);
+  const start = await asBrowser(page, `/v1/cases/${open.case_id}/investigations`, { method: "POST" });
+  expect(start.status).toBe(403);
+  await page.screenshot({ path: `${SHOTS}/viewer-case-desktop.png`, fullPage: true });
+});
+
+test("sign out revokes the session; the old cookie no longer works", async ({ page, playwright }) => {
+  await page.goto("/");
+  await signIn(page, "analyst-a");
+  const cookie = (await page.context().cookies()).find((c) => c.name === "risklens_session");
+  expect(cookie?.httpOnly).toBe(true);
+  expect(cookie?.sameSite).toBe("Lax");
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  const replay = await playwright.request.newContext();
+  const old = await replay.get(`${API}/v1/whoami`, { headers: { Cookie: `risklens_session=${cookie!.value}` } });
+  expect(old.status()).toBe(401);
+  expect((await old.json()).detail.code).toBe("SESSION_EXPIRED");
+  await replay.dispose();
 });

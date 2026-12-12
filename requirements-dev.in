@@ -3,3 +3,5 @@
 httpx==0.29.0
 pytest==9.2.0
 ruff==0.17.6
+# Local identity-provider setup only (bcrypt hashes for Dex static users).
+bcrypt==5.0.0

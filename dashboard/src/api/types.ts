@@ -134,6 +134,10 @@ export interface Job {
   /** Versions the API requested; recorded=false means derived from the idempotency key (jobs before migration 007). */
   requested_versions?: Record<string, string> | null;
   requested_versions_recorded?: boolean;
+  /** Why no worker runs this waiting job, as recorded by a worker that refused it (Phase 7). */
+  waiting_reason?: "VERSION_MISMATCH" | "LEGACY_UNVERSIONED" | null;
+  waiting_detail?: { requested_versions?: Record<string, string> | null; worker_versions?: Record<string, string> } | null;
+  waiting_since?: string | null;
 }
 
 export interface Overview {
@@ -151,9 +155,24 @@ export interface HistoryRecord {
   created_at: string;
 }
 
-export interface Whoami {
+export type Role = "viewer" | "analyst";
+
+export interface Membership {
   merchant_id: string;
-  identity: string;
-  individual_identity: null;
-  note: string;
+  role: Role;
+}
+
+/** GET /v1/whoami for a signed-in analyst (session cookie). */
+export interface AnalystIdentity {
+  identity: "analyst";
+  email: string;
+  name: string | null;
+  subject: string;
+  issuer: string;
+  memberships: Membership[];
+  /** permissions per role, from the server's permission matrix */
+  permissions: Record<string, string[]>;
+  csrf_token: string;
+  expires_at: string;
+  idle_expires_at: string;
 }

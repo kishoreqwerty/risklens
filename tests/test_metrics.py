@@ -141,10 +141,20 @@ def test_consumer_lag_sums_unread_messages_per_partition():
     # p0: position 5; p1: no position, committed 8; p2: no position, nothing committed (low watermark 3).
     partitions = [tp(0, 5), tp(1, -1001), tp(2, -1001)]
     watermarks = iter([(0, 9), (0, 10), (3, 10)])
+    calls = []
+
+    def watermark(tp, cached):
+        calls.append(cached)
+        return next(watermarks)
+
     consumer = SimpleNamespace(assignment=lambda: partitions, position=lambda tps: tps,
                                committed=lambda tps, timeout: [tp(0, 5), tp(1, 8), tp(2, -1001)],
-                               get_watermark_offsets=lambda tp, timeout, cached: next(watermarks))
+                               get_watermark_offsets=watermark)
     assert obs.consumer_lag(consumer) == (9 - 5) + (10 - 8) + (10 - 3)
+    assert calls == [True, True, True]  # cached: never a broker request on the consumer's connection
+    unknown = SimpleNamespace(assignment=lambda: partitions[:1], position=lambda tps: tps,
+                              get_watermark_offsets=lambda tp, cached: (-1001, -1001))
+    assert obs.consumer_lag(unknown) == 0  # not fetched yet: skipped, not counted
     assert obs.consumer_lag(SimpleNamespace(assignment=list)) is None
 
 

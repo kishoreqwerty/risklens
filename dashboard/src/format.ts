@@ -74,6 +74,8 @@ export function reasonExplanation(reason: string | null | undefined): string | n
       return "The model reported insufficient evidence although the required evidence was retrieved.";
     case "OUTPUT_TRUNCATED":
       return "The model's final output hit the output-token limit repeatedly.";
+    case "OPERATOR_CANCELLED":
+      return "An operator cancelled this job before it ran (see the audit history). You can request it again; a new job uses the current versions.";
     default:
       return null;
   }

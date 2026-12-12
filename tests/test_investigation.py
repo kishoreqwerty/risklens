@@ -18,6 +18,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from app.database import migrate
 from app.main import create_app
@@ -662,11 +663,82 @@ def test_incompatible_worker_does_not_run_a_job_requested_for_another_version(en
     assert (row["status"], row["attempts"], row["versions"]) == ("queued", 0, {})
     warnings = [r.getMessage() for r in caplog.records if job["job_id"] in r.getMessage()]
     assert len(warnings) == 1 and "react-agent-v3" in warnings[0] and "react-agent-v1" in warnings[0]
+    # Visible to the analyst (Phase 7): why it waits, with both version sets, recorded once in the audit
+    # history even when another stale worker process (empty in-memory refusal set) refuses it again.
+    view = env.client.get(f"/v1/cases/{case_id}/investigations/{job['job_id']}", headers=env.headers()).json()
+    assert view["waiting_reason"] == "VERSION_MISMATCH" and view["waiting_since"] is not None
+    assert view["waiting_detail"]["worker_versions"]["agent_version"] == "react-agent-v1"
+    assert view["waiting_detail"]["requested_versions"] == execution_versions()
+    env.worker().run_once()  # a second stale process
+    waiting = [h for h in env.client.get(f"/v1/cases/{case_id}/history", headers=env.headers()).json()
+               if h["event_type"] == "investigation.waiting"]
+    assert len(waiting) == 1 and waiting[0]["payload"]["reason"] == "VERSION_MISMATCH"
     monkeypatch.undo()
     env.drive(env.worker())
     view = env.client.get(f"/v1/cases/{case_id}/investigations/{job['job_id']}", headers=env.headers()).json()
     assert view["status"] == "completed"
     assert {k: view["versions"][k] for k in execution_versions()} == view["requested_versions"]
+    assert view["waiting_reason"] is None and view["waiting_detail"] is None  # cleared when claimed
+
+
+def insert_legacy_question(env, case_id, decided) -> str:
+    """A question job as written before migration 007: no requested_versions."""
+    job_id = str(uuid4())
+    env.db.execute(
+        "INSERT INTO investigation_jobs (id, merchant_id, case_id, transaction_id, kind, dedup_key, request_hash, "
+        "question) VALUES (%s,%s,%s,%s,'question',%s,'legacy',%s)",
+        (job_id, env.merchants[0], case_id, decided["transaction_id"], f"question:{case_id}:{uuid4().hex}",
+         Jsonb({"intent": "explain_decision", "question": "Why was this reviewed?"})))
+    return job_id
+
+
+def test_legacy_unversioned_question_is_not_run_and_an_operator_can_cancel_it(env, capsys):
+    # Before Phase 7 any worker ran these, under whatever versions it happened to have.
+    from investigation import admin
+
+    case_id, decided = env.make_case()
+    job_id = insert_legacy_question(env, case_id, decided)
+    env.drive(env.worker())
+    row = job_row(env, job_id)
+    assert (row["status"], row["attempts"], row["versions"], row["requested_versions"]) == ("queued", 0, {}, None)
+    view = env.client.get(f"/v1/cases/{case_id}/questions/{job_id}", headers=env.headers()).json()
+    assert view["waiting_reason"] == "LEGACY_UNVERSIONED" and view["requested_versions_recorded"] is False
+
+    assert admin.main(["waiting"], env.settings) == 0
+    listed = {j["id"]: j for j in json.loads(capsys.readouterr().out)}
+    assert listed[job_id]["waiting_reason"] == "LEGACY_UNVERSIONED"
+
+    assert admin.main(["cancel", "--job", job_id, "--note", "unversioned legacy question", "--operator", "ops-1"],
+                      env.settings) == 0
+    assert json.loads(capsys.readouterr().out)["cancelled"] is True
+    view = env.client.get(f"/v1/cases/{case_id}/questions/{job_id}", headers=env.headers()).json()
+    assert (view["status"], view["status_reason"], view["attempts"]) == ("failed", "OPERATOR_CANCELLED", 0)
+    assert view["result"]["cancelled_by"] == "operator:ops-1"
+    finished = [h for h in env.client.get(f"/v1/cases/{case_id}/history", headers=env.headers()).json()
+                if h["event_type"] == "question.finished"]
+    assert len(finished) == 1 and finished[0]["payload"]["cancelled_by"] == {"type": "operator", "name": "operator:ops-1"}
+    assert finished[0]["payload"]["waiting_reason"] == "LEGACY_UNVERSIONED"
+    # Cancelling twice changes nothing; the worker never picks it up.
+    assert admin.main(["cancel", "--job", job_id, "--note", "again"], env.settings) == 1
+    capsys.readouterr()
+    assert env.worker().run_once() is None
+
+
+def test_a_job_held_by_a_live_worker_cannot_be_cancelled(env, capsys):
+    from investigation import admin
+
+    case_id, _ = env.make_case()
+    job = env.start(case_id).json()
+    env.db.execute("UPDATE investigation_jobs SET status='running', attempts=1, lease_owner='w', "
+                   "lease_expires_at = now() + interval '5 minutes' WHERE id=%s", (job["job_id"],))
+    assert admin.main(["cancel", "--job", job["job_id"], "--note", "x"], env.settings) == 1
+    capsys.readouterr()
+    assert job_row(env, job["job_id"])["status"] == "running"
+    env.db.execute("UPDATE investigation_jobs SET lease_expires_at = now() - interval '1 second' WHERE id=%s",
+                   (job["job_id"],))
+    assert admin.main(["cancel", "--job", job["job_id"], "--note", "worker gone"], env.settings) == 0  # the lease expired
+    capsys.readouterr()
+    assert job_row(env, job["job_id"])["status"] == "failed"
 
 
 def test_legacy_job_is_matched_by_the_versions_in_its_idempotency_key(env):

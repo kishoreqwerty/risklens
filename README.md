@@ -10,9 +10,10 @@ RiskLens is a fraud decision and investigation platform for risk analysts. Phase
 | 2. Data contract, models, API scoring | Complete. Training, evaluation, versioning and API scoring work. Isolation Forest stays in shadow mode |
 | 3. Kafka outbox publishing, review cases, Redis features | Implemented and verified against real Kafka, Redis and PostgreSQL. Redis features run in shadow mode; PostgreSQL stays the serving feature source |
 | 4. Investigation agent, RAG, case APIs | Implemented and verified offline (full suite with fake providers against real PostgreSQL/pgvector, Kafka and Redis). Two opt-in live runs; neither ended complete (see below). Live calls are disabled by default |
-| 5. Analyst dashboard | Implemented and verified locally: React + TypeScript dashboard on the real API, dispositions with optimistic concurrency, audit and feedback events, Playwright journey against a real local stack. Sign-in is a local-development merchant key held in memory; analyst accounts and roles are **not** implemented |
+| 5. Analyst dashboard | Implemented and verified locally: React + TypeScript dashboard on the real API, dispositions with optimistic concurrency, audit and feedback events, Playwright journey against a real local stack. Since Phase 7 analysts sign in individually (see row 7) |
 | 6. Evaluation and monitoring | Checkpoint. **Implemented and verified offline:** evaluation framework (held-out synthetic set, workflow/retrieval/answer layers, versioned checks), fixed-evidence baseline vs ReAct comparison, optional tracing, Prometheus monitoring, live-call accounting protections. **Live evidence:** one completed baseline run; ReAct stopped by the budget; no comparable live pair and no completed live ReAct investigation. Broader live evaluation pending |
-| 7–8 | Specifications only; not started |
+| 7. Hardening | In progress, not committed. **Done and verified locally:** individual analyst sign-in (OpenID Connect with Dex locally, server-side sessions, per-merchant viewer/analyst roles enforced by the API, audit records naming the analyst); diagnosis and fixes of the intermittent streaming failures; visible waiting reasons and audited operator cancel for jobs no worker will run; a bounded reliability check on an isolated stack; dependency scans in CI. **Not done:** connection pooling, rate and size limits, backpressure, sustained-load testing, backup/restore, model promotion/rollback, runbook and demo script |
+| 8 | Specification only; not started |
 
 Current verified results, limitations and reproduction commands: docs/STATUS.md. Model results: docs/MODEL_REPORT.md. Data provenance: docs/DATA_CARD.md.
 
@@ -64,19 +65,24 @@ Phase 5:
 - Dispositions (Confirm fraud, False positive, Escalate, Close) with a documented transition table. Closure is separate from the fraud label. Optimistic concurrency (`expected_version`) means no analyst silently overwrites another. Each change writes the case, an audit record and a `case.disposition_changed` outbox event in one transaction; the publisher sends these to their own Kafka topic.
 - New merchant-scoped endpoints (docs/API.md) and migrations 006–007. Existing endpoints and the decision path are unchanged.
 - Workers only run jobs requested for their own agent, prompt and tool-schema versions, so a stale worker image cannot silently run a job meant for another version.
-- Local-development sign-in: paste a merchant API key; it stays in browser memory only (not saved; a reload signs out). It identifies a merchant, not an individual analyst.
+- Phase 5 sign-in was a merchant API key held in browser memory; Phase 7 replaced it with individual analyst sign-in.
 - **Verification** (details in docs/STATUS.md): backend suite 189 passed, 1 skipped (paid live test), ruff clean; dashboard typecheck, lint, 35 unit/component tests and build pass; Playwright journey 3 passed against an isolated local stack with the fake provider; read-only check against the real development data at desktop and narrow widths. No paid calls were made.
 
 Phase 6 (checkpoint; details and evidence in docs/STATUS.md):
 - **Implemented and verified offline** (fake and scripted providers): held-out synthetic evaluation set and runner with workflow, retrieval and answer layers and versioned checks; a fixed evidence-plus-summary baseline compared with ReAct on the same cases; run diagnostics saved before cleanup; optional OpenTelemetry tracing with sanitized export; Prometheus metrics with optional Prometheus/Grafana/Jaeger; live-call accounting in a separate, tamper-resistant ledger database with the historical charge carried over. Fake-provider results show workflow behaviour only.
 - **Live evidence:** one authorized comparison on one synthetic scenario. The baseline completed (after two repairs); ReAct was stopped by the token budget before its fourth request. There is **no comparable live pair and no completed live ReAct investigation** (the two Phase 4 live runs also ended incomplete).
-- **Limitations:** intermittent, unexplained Redis/Kafka timing failures in the streaming tests; lexical (hashed-vector) retrieval with weak paraphrase recall on the held-out queries; traces stored in memory only (no durable trace storage); evaluation checks are deterministic proxies by one author; no analyst accounts or roles.
+- **Limitations:** (the streaming timing failures and missing analyst accounts were addressed in Phase 7, below); lexical (hashed-vector) retrieval with weak paraphrase recall on the held-out queries; traces stored in memory only (no durable trace storage); evaluation checks are deterministic proxies by one author.
+
+Phase 7 (in progress; details in docs/STATUS.md):
+- **Analyst sign-in and roles.** OpenID Connect sign-in (authorization code + PKCE; Dex locally), server-side sessions in PostgreSQL with an HttpOnly cookie, CSRF protection, idle and absolute expiry, and sign-out that revokes. Per-merchant roles: `viewer` reads, `analyst` also starts investigations and changes cases. Merchant API keys remain for ingestion and can no longer change cases. New audit records name the analyst; earlier records keep their merchant-key attribution.
+- **Streaming reliability.** The intermittent failures had separate causes: watermark housekeeping errors that killed the feature worker, consumers that stopped after a Kafka outage, and test helpers that depended on timing. Fixed with regression tests and checked with a bounded fault-injection run (docs/OPERATIONS.md, "Reliability check").
+- **Jobs no worker will run** show why in the dashboard; legacy unversioned questions are no longer run automatically; operators cancel with an audited command.
 
 Runtime model providers: models are trained and served locally with XGBoost 3.4.1 (CPU build) and scikit-learn 1.9.1. No external model API is called in Phases 1–3. Phase 4 can call the OpenAI API only when explicitly enabled (see docs/OPERATIONS.md); it is off by default.
 
 ## Planned
 
-Analyst accounts and role authorization, a comparable live evaluation (needs a budget decision), release hardening, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
+The rest of Phase 7 (pooling, limits, sustained load, backup/restore, model promotion, runbook), a comparable live evaluation (needs a budget decision), release hardening, and AWS deployment. See docs/ROADMAP.md. These components are not implemented in this checkpoint.
 
 ## Start locally
 
@@ -119,7 +125,7 @@ Dashboard checks (no backend or credentials needed; the same steps run in CI):
 cd dashboard && npm ci && npm run typecheck && npm run lint && npm test && npm run build
 ```
 
-End-to-end journey against a real, isolated local stack (fresh merchants in `risklens_test`, the fake worker, no paid calls; the development database is not touched):
+End-to-end journey against a real, isolated local stack (fresh merchants in `risklens_test`, the fake worker, its own Dex identity provider on 127.0.0.1:5557 with generated analysts, no paid calls; the development database is not touched). Since Phase 7 every journey signs in through Dex (viewer, analyst, cross-merchant and sign-out checks):
 
 ```sh
 cd dashboard && npx playwright install chromium && cd ..
@@ -202,9 +208,9 @@ INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build
 
 Then `POST /v1/cases/{case_id}/investigations` and poll `GET /v1/cases/{case_id}/investigations/{job_id}` (docs/API.md). With the default `INVESTIGATION_PROVIDER=disabled`, jobs fail with `PROVIDER_DISABLED`.
 
-## Analyst dashboard (Phase 5)
+## Analyst dashboard (Phase 5, sign-in from Phase 7)
 
-Needs Node.js 24 (verified with 24.18.0) and the API from "Start locally". Upgrading an existing checkout (migrations 006–007; data is kept):
+Needs Node.js 24 (verified with 24.18.0) and the API from "Start locally". Upgrading an existing checkout (migrations 006–012; data is kept):
 
 ```sh
 docker compose --profile investigation --profile streaming build
@@ -214,12 +220,15 @@ docker compose up -d --wait api
 
 ```sh
 docker compose up -d --wait db api
+docker compose run --rm --no-deps -v "$PWD":/app api python scripts/setup_auth.py   # once: local Dex + 3 analysts
+docker compose --profile auth up -d dex
+docker compose up -d --wait api                                                     # reads the generated .env.auth
 cd dashboard
 npm ci
 npm run dev
 ```
 
-Open **http://127.0.0.1:5173** and paste the `demo-merchant-a` key from `MERCHANT_API_KEYS` in your local `.env`. The key is held in this tab's memory only, so a reload signs you out. Vite proxies `/api` to `RISKLENS_API_URL` (default `http://127.0.0.1:8000`); for another backend run `RISKLENS_API_URL=http://127.0.0.1:8001 npm run dev`. Polling and paging are set with `VITE_POLL_INITIAL_MS`, `VITE_POLL_MAX_MS`, `VITE_POLL_TIMEOUT_MS` and `VITE_PAGE_SIZE` (docs/OPERATIONS.md). Never put a key in a `VITE_*` variable: those are compiled into the public bundle.
+Open **http://127.0.0.1:5173**, choose **Sign in** and use an email and password from `dex/local-analysts.txt` (generated, git-ignored, never printed): `viewer-a@risklens.test` can only read; `analyst-a@risklens.test` can act on the first merchant; `analyst-b@risklens.test` on the second. Dex is for local development only; deployment needs a real OpenID Connect provider and HTTPS (docs/OPERATIONS.md, "Analyst sign-in"). Vite proxies `/api` to `RISKLENS_API_URL` (default `http://127.0.0.1:8000`); for another backend run `RISKLENS_API_URL=http://127.0.0.1:8001 npm run dev`. Polling and paging are set with `VITE_POLL_INITIAL_MS`, `VITE_POLL_MAX_MS`, `VITE_POLL_TIMEOUT_MS` and `VITE_PAGE_SIZE` (docs/OPERATIONS.md). Never put a key in a `VITE_*` variable: those are compiled into the public bundle.
 
 Optional, for a demo:
 - **Investigations offline:** `INVESTIGATION_PROVIDER=fake docker compose --profile investigation up -d --build investigation-worker` (`--build` matters: an old worker image keeps old code, and a worker only runs jobs requested for its own versions). Results are labelled "Fake provider output … not a model investigation". Without a worker, requested jobs stay queued; with the default `disabled` provider they fail with `PROVIDER_DISABLED`. No paid call is made unless you explicitly configure OpenAI (docs/OPERATIONS.md).

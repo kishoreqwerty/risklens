@@ -18,3 +18,5 @@ prometheus-client==0.26.0
 # Tracing (Phase 6, optional at runtime): same release as the locked opentelemetry-api.
 opentelemetry-sdk==1.45.2
 opentelemetry-exporter-otlp-proto-http==1.45.2
+# Analyst authentication (Phase 7): OpenID Connect ID-token validation (JWKS, JWT).
+authlib==1.9.10

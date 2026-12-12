@@ -1,6 +1,27 @@
 # API contract
 
-Every `/v1` endpoint requires `X-API-Key`. The server derives the merchant from the key. Client-supplied merchant IDs are not accepted.
+Every `/v1` endpoint requires a principal (Phase 7):
+
+- **Service:** `X-API-Key`. The server derives the merchant from the key; client-supplied merchant IDs are not accepted. For ingestion and automation.
+- **Analyst:** the `risklens_session` cookie set by `GET /auth/callback` after OpenID Connect sign-in. The merchant is chosen with `X-RiskLens-Merchant` among the analyst's memberships (optional with exactly one). Unsafe methods also need `X-CSRF-Token` (from `/v1/whoami`).
+
+A request carrying both is rejected (400). Each endpoint requires one permission:
+
+| Permission | Endpoints | service | viewer | analyst |
+|---|---|---|---|---|
+| `transactions:submit` | `POST /v1/transactions` | yes | no | no |
+| `transactions:read` | `GET /v1/transactions…` | yes | no | no |
+| `data:read` | overview, summaries, cases, evidence, history, job lists and views | yes | yes | yes |
+| `jobs:start` | `POST …/investigations`, `POST …/questions` | yes | no | yes |
+| `cases:dispose` | `POST …/disposition` | no | no | yes |
+
+Errors use `{"detail": {"code", "message"}}`: 401 `NOT_SIGNED_IN`, 401 `SESSION_EXPIRED`, 403 `FORBIDDEN` (role), 403 `CSRF`, 403 `NOT_A_MEMBER`, 400 `MERCHANT_REQUIRED`. An invalid API key is 401 as before; another merchant's resource is 404.
+
+## Analyst sign-in (Phase 7)
+
+- `GET /auth/login?return_to=/path` → 302 to the identity provider (authorization code + PKCE S256, state and nonce). `return_to` must be a relative path. 503 `SIGN_IN_NOT_CONFIGURED` or `PROVIDER_UNREACHABLE`.
+- `GET /auth/callback?code=&state=` → validates state (single use, 10 minutes, bound to the browser by a short-lived cookie), exchanges the code, validates the ID token (signature via JWKS, issuer, audience, expiry, nonce, `email_verified`), creates a session, sets the HttpOnly SameSite=Lax cookie and redirects to `return_to`. Failures redirect to `/?sign_in_error=<code>` (`PROVIDER_REFUSED`, `INVALID_STATE`, `TOKEN_EXCHANGE_FAILED`, `INVALID_ID_TOKEN`, `EMAIL_NOT_VERIFIED`, `PROVIDER_UNREACHABLE`); provider details are logged, never shown.
+- `POST /auth/logout` (needs `X-CSRF-Token` when a session exists) revokes the session server-side and clears the cookie.
 
 ## POST /v1/transactions
 
@@ -68,7 +89,7 @@ Merchant-scoped recent decisions. limit is 1–100. Offset pagination is adequat
 
 ## Cases and investigations (Phase 4)
 
-All endpoints use the same `X-API-Key` merchant authentication. The merchant always comes from the key; cases, jobs and evidence of other merchants return 404. Investigations are asynchronous. Starting one only records a job, which a separate worker runs. They never change payment decisions, case status or analyst dispositions, and they perform no financial actions.
+Authenticated as described at the top (reading needs `data:read`; starting jobs needs `jobs:start`). The merchant comes from the key or the analyst's selected membership; cases, jobs and evidence of other merchants return 404. Job request audit records include `requested_by` (the analyst, or the merchant key). Investigations are asynchronous. Starting one only records a job, which a separate worker runs. They never change payment decisions, case status or analyst dispositions, and they perform no financial actions.
 
 ### GET /v1/cases and GET /v1/cases/{case_id}
 
@@ -97,6 +118,7 @@ The `X-Total-Count` response header holds the number of matching cases.
 |---|---|
 | `status` | `queued`, `running`, `completed`, `incomplete` or `failed` |
 | `status_reason` | `OK`, or an actionable reason (table below) |
+| `waiting_reason`, `waiting_detail`, `waiting_since` | Phase 7: set while a waiting job is refused by the running worker: `VERSION_MISMATCH` (detail: requested and worker versions) or `LEGACY_UNVERSIONED` (a question created before versions were recorded; never run automatically). Cleared when a worker claims the job. An operator-cancelled job is `failed` / `OPERATOR_CANCELLED` |
 | `versions` | what actually ran: agent, prompt (version and SHA-256), tool schema (version and SHA-256), provider, model, live flag, retrieval index, corpus document versions, limits, library versions. Empty until a worker claims the job |
 | `requested_versions` | what the API requested: `agent_version`, `prompt_version`, `tool_schema_version`. Recorded at creation since migration 007 (`requested_versions_recorded: true`). For older investigation jobs it is derived from the idempotency key, which names agent and prompt only (`requested_versions_recorded: false`); older question jobs have null |
 | `usage` | rounds, tool calls, provider calls, retries, repairs, input and output tokens (`tokens_are_estimates` is true for the fake provider), estimated cost when prices are configured, elapsed time, resumed |
@@ -146,7 +168,7 @@ History novelty is scoped to the retrieved window: the indicators are `category_
 |---|---|
 | completed | `OK` |
 | incomplete | `ROUND_LIMIT`, `TIME_LIMIT`, `OUTPUT_TOKEN_BUDGET`, `INPUT_TOKEN_BUDGET`, `MALFORMED_MODEL_OUTPUT`, `OUTPUT_TRUNCATED` (provider stopped at the per-call output limit), `INVALID_FINAL_OUTPUT`, `INVALID_EVIDENCE_REFERENCES`, `UNSUPPORTED_MONEY_AMOUNTS`, `UNRETRIEVED_GUIDANCE_CLAIM`, `UNSUPPORTED_NOVELTY_CLAIM` (first-time or first-ever wording beyond the retrieved window), `REQUIRED_EVIDENCE_MISSING`, `INSUFFICIENT_EVIDENCE`, `MODEL_REPORTED_INSUFFICIENT_EVIDENCE`, `NO_OUTCOME` |
-| failed | `PROVIDER_DISABLED`, `PROVIDER_<KIND>` (non-transient, for example `PROVIDER_AUTH`, `PROVIDER_BAD_REQUEST`), `PROVIDER_<KIND>_RETRIES_EXHAUSTED` (timeout, rate_limited, unavailable), `PROVIDER_ERROR`, `LIVE_TOKEN_BUDGET_EXHAUSTED`, `LIVE_LEDGER_UNAVAILABLE` (the live ledger could not be reached; no request was sent), `ATTEMPTS_EXHAUSTED` |
+| failed | `PROVIDER_DISABLED`, `PROVIDER_<KIND>` (non-transient, for example `PROVIDER_AUTH`, `PROVIDER_BAD_REQUEST`), `PROVIDER_<KIND>_RETRIES_EXHAUSTED` (timeout, rate_limited, unavailable), `PROVIDER_ERROR`, `LIVE_TOKEN_BUDGET_EXHAUSTED`, `LIVE_LEDGER_UNAVAILABLE` (the live ledger could not be reached; no request was sent), `ATTEMPTS_EXHAUSTED`, `OPERATOR_CANCELLED` (Phase 7: cancelled before it ran; `result.cancelled_by` and `note`) |
 
 **Version compatibility.** A worker claims a job only if the job's requested versions equal the worker's own agent, prompt and tool-schema versions (older jobs: the agent and prompt named in the idempotency key). A worker built from other code never claims it: `attempts` stays unchanged, nothing is retried, and the worker logs a warning naming both version sets. The job waits until a compatible worker runs. Recording the requested versions does not change idempotency: the key and request hash are as before, so an existing job (including one an outdated worker ran) is still returned for its key.
 
@@ -189,11 +211,11 @@ Currencies without a configured precision get no `amount_major` and a note; no p
 
 ## Analyst dashboard endpoints (Phase 5)
 
-Same `X-API-Key` merchant authentication; every query is scoped by the merchant derived from the key, and another merchant's case returns 404. **The key identifies a merchant, not an individual analyst: there are no analyst accounts or roles yet.**
+Authenticated as above; every query is scoped by the selected merchant, and another merchant's case returns 404.
 
 ### GET /v1/whoami
 
-`{merchant_id, identity: "merchant API key", individual_identity: null, roles: null, note}`. The dashboard uses it to check a key at sign-in.
+For an analyst session: `{identity: "analyst", email, name, subject, issuer, memberships: [{merchant_id, role}], permissions: {role: [permission…]}, csrf_token, expires_at, idle_expires_at, now}`; 401 `NOT_SIGNED_IN` or `SESSION_EXPIRED` otherwise. For a service key: `{merchant_id, identity: "merchant API key", individual_identity: null, …}`.
 
 ### GET /v1/overview?from=&to=
 
@@ -236,7 +258,7 @@ A closed case accepts no further actions. Closure and the fraud label are indepe
 
 - **Optimistic concurrency.** `expected_version` must equal the case's current `version`; the row is locked, and a successful change increments it. Otherwise 409 `{"code": "VERSION_CONFLICT", "message", "current_version"}` and nothing is written: no request silently overwrites another.
 - A disallowed transition returns 409 `{"code": "TRANSITION_NOT_ALLOWED", "message"}`. Another merchant's case returns 404.
-- **Atomic.** The case update, an audit record (`case.disposition_changed`) and an outbox event are written in one transaction. `disposition_by` is `merchant:<merchant_id>` for label changes; the audit actor is `{type: "merchant_api_key", merchant_id, individual_identity: null}`.
+- **Atomic.** The case update, an audit record (`case.disposition_changed`) and an outbox event are written in one transaction. Requires an analyst session with role `analyst` (merchant keys get 403 since Phase 7). `disposition_by` is `analyst:<email>` for label changes; the audit actor and the feedback event's `actor` are `{type: "analyst", merchant_id, role, issuer, subject, email, individual_identity: email}`. Changes made before Phase 7 keep `merchant:<merchant_id>` and `{type: "merchant_api_key", …, individual_identity: null}`.
 - Returns the updated case.
 
 ## GET /health/live and /health/ready

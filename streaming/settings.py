@@ -24,3 +24,6 @@ class StreamingSettings(BaseSettings):
     feature_store_prefix: str = Field(default="rl:feat", pattern=r"^[A-Za-z0-9_.:-]+$")
     feature_late_margin_seconds: int = Field(default=7 * 86400, ge=0, le=90 * 86400)
     consumer_poll_seconds: float = Field(default=0.5, gt=0, le=10)
+    # A consumer whose group coordinator stays unreachable this long is recreated (Phase 7; see
+    # streaming/consumer.py). Must exceed a normal rebalance; the session timeout is 45 s.
+    consumer_coordinator_timeout_seconds: float = Field(default=90, ge=10, le=3600)

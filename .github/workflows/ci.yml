@@ -75,3 +75,19 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+  dependency-audit:
+    # Known-vulnerability scan of the locked Python and npm dependencies (public advisory databases;
+    # no credentials, no paid services). Verified clean locally on 2026-12-01.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pip-audit==2.9.0
+      - run: pip-audit --disable-pip --no-deps -r requirements-dev.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm audit --audit-level=high
+        working-directory: dashboard

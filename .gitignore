@@ -18,3 +18,8 @@ CLAUDE.md
 CLAUDE.local.md
 AGENTS.md
 prompts-local/
+
+# Local identity provider (scripts/setup_auth.py): generated config with password hashes and client
+# secret, and the generated analyst passwords. Never committed.
+dex/config.local.yaml
+dex/local-analysts.txt

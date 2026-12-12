@@ -69,7 +69,11 @@ Redis is a rebuildable cache, never a source of truth. While it is being rebuilt
 
 ## Pending outbox events or consumer lag do not drain
 
-Check `docker compose --profile streaming logs publisher case-consumer feature-worker`. Rows with `last_publish_error` show failed deliveries; they are retried with backoff. Messages that can never be processed are in `consumer_dead_letters` and do not block their partition. On a busy host, consumers process about 150 messages per second, because each message's offset is committed synchronously after its database or Redis work.
+Check `docker compose --profile streaming logs publisher case-consumer feature-worker`. Rows with `last_publish_error` show failed deliveries; they are retried with backoff. Messages that can never be processed are in `consumer_dead_letters` and do not block their partition. Offsets are committed after each message's database or Redis work. Since Phase 7 the commit is asynchronous (a synchronous commit could hang indefinitely once the group coordinator was lost); a failed commit only causes redelivery, which every consumer deduplicates by event ID, and is counted in `risklens_consumer_commit_failures_total`. (The Phase 3 figure of about 150 messages per second was measured with synchronous commits and has not been re-measured.)
+
+After a Kafka outage (Phase 7 reliability check, Kafka paused 10 s):
+- **A consumer that stays out of its group** ("Consumer group session timed out … without a successful response from the group coordinator (broker -1)", then repeated `REQTMOUT … GroupCoordinator … 1 out-queue`) is now abandoned once its group state has not been `up` for `CONSUMER_COORDINATOR_TIMEOUT_SECONDS` (default 90). The service logs the failure and recreates the consumer after 5 s; `risklens_consumer_recreated_total` counts it. Before Phase 7 such a consumer stopped consuming without an error until it was restarted, which still fixes it: `docker compose --profile streaming restart case-consumer feature-worker`.
+- **Feature watermarks stop advancing with "Watermark tick skipped (… FENCED_LEADER_EPOCH …)"**: the worker now discards its admin client after a failed lookup and recovers on the next tick (`risklens_feature_watermark_tick_failures_total`). Until watermarks advance, Redis-sourced features fall back to rules (`stale_features`), never to incomplete history.
 
 ## Redis feature source reports stale or missing features
 
@@ -249,10 +253,10 @@ docker compose --profile streaming up -d --build publisher
 ```
 
 - **Dashboard does not start: port 5173 in use.** Vite binds 127.0.0.1:5173 with `strictPort`. Run `npm run dev -- --port 5174` and open that port. Another app listening on `localhost:5173` over IPv6 can answer `http://localhost:5173` instead of the dashboard, so open `http://127.0.0.1:5173`.
-- **"That API key was not accepted."** The dashboard proxies `/api` to `RISKLENS_API_URL` (default `http://127.0.0.1:8000`). Check the API is healthy and that the key is one of the `MERCHANT_API_KEYS` in `.env`. Reloading the page signs out by design (the key is held in memory only).
+- **Signing in.** Since Phase 7 the dashboard signs analysts in through OpenID Connect; merchant keys are no longer accepted in the browser. See "Analyst sign-in (Phase 7)" below.
 - **"Not found for this merchant".** The case belongs to another merchant or does not exist. This is the API's tenant isolation (404), not a dashboard bug.
 - **"This case was changed by another request".** A 409 `VERSION_CONFLICT`: someone saved a change after you loaded the case. Nothing of yours was written. Use **Load latest**, review, and act again.
-- **Investigation stays queued and the worker logs "Not running … job …: requested for …".** The job was requested for different agent/prompt/tool-schema versions than the worker runs (usually a stale worker image). Workers never claim such jobs, so no attempt is used and nothing retries. Rebuild and recreate the worker from the same source as the API (`docker compose --profile investigation up -d --build investigation-worker`); it then runs the job. A finished job that shows "did not use the versions it was requested for" was run by an outdated worker before this check existed.
+- **Investigation stays queued and the dashboard says "No running worker can run this job" (or the worker logs "Not running … job …").** See "Jobs no worker will run (Phase 7)" below. A finished job that shows "did not use the versions it was requested for" was run by an outdated worker before the version check existed.
 - **Investigation stays queued / "Stopped checking after N s".** No investigation worker is running, or it is busy. Polling backs off up to `VITE_POLL_MAX_MS` and stops after `VITE_POLL_TIMEOUT_MS`; reload the case to check again. Start a worker with `INVESTIGATION_PROVIDER=fake` for offline demos (see Investigations above). With no provider, jobs fail with `PROVIDER_DISABLED`, which the dashboard shows as a failed run.
 - **Feedback events stay pending.** `case.disposition_changed` events wait in the outbox until the publisher runs (streaming profile). Dispositions themselves are already committed.
 - **Polling and URL settings** are build-time Vite variables (`dashboard/.env.local`, git-ignored): `VITE_API_BASE_URL` (default `/api`), `VITE_POLL_INITIAL_MS` (1000), `VITE_POLL_MAX_MS` (10000), `VITE_POLL_TIMEOUT_MS` (300000), `VITE_PAGE_SIZE` (20). Never put a key in these: anything `VITE_*` is compiled into public JavaScript.
@@ -261,9 +265,99 @@ docker compose --profile streaming up -d --build publisher
 
 Check `docker stats --no-stream`. All Compose projects share one Docker Desktop VM (here 15 CPUs and 8 GB). During Phase 3 verification, unrelated containers in other projects used most of the CPU and memory. Docker commands took minutes, and one PostgreSQL backend was terminated by signal 13, which triggered automatic crash recovery (no data lost; verified by checksums). Stop unrelated projects, or give Docker Desktop more resources, before measuring.
 
+## Upgrading to Phase 7
+
+Data and volumes are kept. Migration 011 adds the analyst tables (memberships, membership events, sessions, sign-in requests); migration 012 adds three nullable columns to `investigation_jobs` (`waiting_reason`, `waiting_detail`, `waiting_since`). Neither changes existing rows. Rebuild every RiskLens image so all services run the same code:
+
+```sh
+docker compose --profile investigation --profile streaming build
+docker compose run --rm api python -m app.database          # migrations 011-012
+docker compose up -d --wait api
+```
+
+## Analyst sign-in (Phase 7)
+
+Analysts sign in individually through OpenID Connect (authorization code flow with PKCE; the API is the confidential client and validates the ID token's signature, issuer, audience, expiry, nonce and verified email). The API then keeps a **server-side session** in PostgreSQL and sets an HttpOnly, SameSite=Lax cookie (`risklens_session`); the browser never holds a token or key. Only a SHA-256 of the session token is stored. Unsafe requests need the session's CSRF token in `X-CSRF-Token`; sign-in state is bound to the browser that started it.
+
+**Who can do what.** Access is per merchant: an analyst is a member of a merchant with role `viewer` or `analyst`. Merchant API keys remain service credentials for ingestion and automation.
+
+| Permission | merchant API key (service) | viewer | analyst |
+|---|---|---|---|
+| submit and read transactions (`/v1/transactions`) | yes | no | no |
+| read cases, evidence, history, overview, jobs | yes | yes | yes |
+| request investigations, ask questions | yes | no | yes |
+| change a case (disposition) | **no** | no | yes |
+
+Requests are refused with 401 `NOT_SIGNED_IN` / `SESSION_EXPIRED`, 403 `FORBIDDEN` (role), 403 `NOT_A_MEMBER` (another merchant), 400 `MERCHANT_REQUIRED` (several memberships and no `X-RiskLens-Merchant`), or 400 when a request carries both a session and an API key. Another merchant's case is a 404, as before.
+
+**Attribution.** New audit records name the individual: dispositions record `actor = {type: analyst, email, subject, issuer, role, merchant_id}` and `disposition_by = analyst:<email>`; investigation/question requests record `requested_by`. Earlier records keep their original merchant-key attribution (`merchant_api_key`, `merchant:<id>`) unchanged, and the dashboard shows them as "merchant API key … (no individual analyst recorded)".
+
+**Sessions.** Idle timeout `SESSION_IDLE_MINUTES` (default 30), absolute lifetime `SESSION_ABSOLUTE_HOURS` (8). Sign out revokes the session server-side (the old cookie stops working at once). Signing out of RiskLens does not sign the user out of the identity provider. Revoking a membership takes effect on the analyst's next request; it does not end the session.
+
+### Local setup (Dex, development only)
+
+Dex (`ghcr.io/dexidp/dex:v2.46.1`, Compose profile `auth`) stands in for an organization's identity provider. One command generates its configuration, the OIDC client secret and three analysts with random passwords, and grants their memberships:
+
+```sh
+docker compose run --rm --no-deps -v "$PWD":/app api python scripts/setup_auth.py
+docker compose --profile auth up -d dex
+docker compose up -d --wait api                               # picks up .env.auth
+cd dashboard && npm run dev                                    # http://127.0.0.1:5173
+```
+
+It writes `dex/config.local.yaml`, `.env.auth` and `dex/local-analysts.txt` (all git-ignored, mode 600; passwords are never printed): `viewer-a@risklens.test` (viewer, first merchant), `analyst-a@risklens.test` (analyst, first merchant) and `analyst-b@risklens.test` (analyst, second merchant). It refuses to overwrite them without `--force`, which also replaces the passwords. Open the dashboard at `http://127.0.0.1:5173` (the registered redirect URI), choose **Sign in** and use a line from `dex/local-analysts.txt`.
+
+Manage memberships (each change is appended to `analyst_membership_events` with the operator's name):
+
+```sh
+docker compose run --rm api python -m app.analysts list
+docker compose run --rm api python -m app.analysts grant --email ana@example.com --merchant demo-merchant-a --role viewer
+docker compose run --rm api python -m app.analysts revoke --email ana@example.com --merchant demo-merchant-a
+```
+
+Troubleshooting (the dashboard shows the code from `?sign_in_error=`): `SIGN_IN_NOT_CONFIGURED` (503) — `.env.auth` missing or the API not recreated; `PROVIDER_UNREACHABLE` — Dex not running or `OIDC_INTERNAL_URL` wrong; `INVALID_STATE` — the sign-in link expired (10 min), was used twice, or was opened in another browser; `INVALID_ID_TOKEN` / `TOKEN_EXCHANGE_FAILED` — client secret or issuer mismatch (rerun `setup_auth.py --force`, then restart Dex and recreate the API); signed in but "no merchant membership" — grant one. Dex uses in-memory storage, so restarting it invalidates its signing keys; existing RiskLens sessions are not affected.
+
+### Deployment requirements (not done here)
+
+- A real OpenID Connect provider with verified emails; register the exact redirect URI `https://<dashboard host>/api/auth/callback`. Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` (from a secret manager), `OIDC_REDIRECT_URI`; `OIDC_INTERNAL_URL` only if the API reaches the provider at a different address.
+- HTTPS only, with `SESSION_COOKIE_SECURE=true`; serve the dashboard and `/api` from one origin (the cookie is SameSite=Lax and the API sets no CORS headers).
+- Membership management by named operators (`python -m app.analysts`), with periodic review of `analyst_membership_events`.
+- Merchant API keys only on servers (ingestion), never in browsers; rotate them through `MERCHANT_API_KEYS`.
+- Not implemented: single logout at the provider, multi-factor policy (delegated to the provider), an admin UI, expired-session cleanup (rows are kept; a periodic `DELETE FROM analyst_sessions WHERE expires_at < now() - interval '30 days'` is enough).
+
+## Jobs no worker will run (Phase 7)
+
+A worker never claims a job requested for other agent/prompt/tool-schema versions than its own, and since Phase 7 it never claims **question jobs created before versions were recorded** (migration 007): nothing says which version they were asked for, and before Phase 7 any worker ran them. Such jobs keep status `queued` with no attempt used (no retry loop). The refusing worker records why on the job (`waiting_reason` = `VERSION_MISMATCH` or `LEGACY_UNVERSIONED`, with both version sets and `waiting_since`), appends one `investigation.waiting` / `question.waiting` audit record per reason and worker version, logs it once per process and counts it in `risklens_investigation_jobs_refused_total`. The dashboard shows the reason on the job.
+
+Recovery, in order of preference:
+
+```sh
+# See every unfinished job and why it waits.
+docker compose --profile investigation run --rm investigation-worker python -m investigation.admin waiting
+# 1. Version mismatch caused by a stale worker image: rebuild the worker from the API's source.
+docker compose --profile investigation up -d --build investigation-worker
+# 2. A job that should not run (legacy unversioned question, retired version): cancel it, with a reason.
+docker compose --profile investigation run --rm investigation-worker \
+  python -m investigation.admin cancel --job <job_id> --note "legacy unversioned question"
+```
+
+Cancelling sets `failed` / `OPERATOR_CANCELLED`, stores the operator and note in the job result and an audit record, and keeps the row and its history. A job held by a live worker (running with an unexpired lease) cannot be cancelled. The analyst can then request a new investigation or ask again; the new job uses the current versions.
+
+## Reliability check (Phase 7)
+
+`scripts/reliability_check.sh` runs a bounded check on its **own disposable stack** (PostgreSQL, Redis, Kafka, API, publisher, case consumer, feature worker and a *fake* investigation worker in per-run containers on a per-run network, with memory limits). It does not use or touch the development stack or other projects, generates and never prints its merchant keys, and removes everything afterwards (`KEEP_STACK=1` keeps it for inspection and prints the removal command).
+
+```sh
+docker compose build api                              # the check runs the risklens-api image
+sh scripts/reliability_check.sh                        # all phases, about 4 minutes
+PHASES="kafka-outage" KEEP_STACK=1 sh scripts/reliability_check.sh
+```
+
+Phases: `baseline`, `kafka-outage` (Kafka paused 10 s), `restarts` (publisher, case consumer and feature worker restarted), `postgres-outage` (paused 5 s), `redis-outage` (paused 10 s), each under synthetic load with 10 % duplicate retries, followed by a bounded drain (outbox empty, every review/block decision has its case, every feature partition reports a fresh watermark); `feedback` (three concurrent dispositions per case: two identical, one conflicting); `jobs` (duplicate investigation requests while the worker restarts); `verify` (one row per idempotency key, one outbox event and one Kafka event per transaction, one case per review/block decision, no dead letters). Limits: `SECONDS_PER_PHASE` (30, max 120), `CONCURRENCY` (8, max 32), `RATE` (80 requests/s), `OUTAGE_SECONDS` (10). Before each phase it stops if the host 1-minute load exceeds `MAX_LOAD` (default: CPU count) or containers use more than `MAX_MEM_PCT` (85) % of Docker's memory. Results (JSON per phase, events and full service logs) go to a temporary directory it prints. Results are local measurements on a shared laptop, not capacity figures; see docs/STATUS.md.
+
 ## Before public deployment
 
-Add TLS, analyst identity and role checks, rate limits, connection pooling, observability, secret management, backup/restore verification, dependency/container scanning, and bounded request/worker concurrency. Keep the database private. Use only synthetic/anonymized authorized data.
+Done locally in Phase 7: individual analyst sign-in with per-merchant roles (needs a real identity provider and HTTPS to deploy, see above), dependency vulnerability scans in CI. Still to add: TLS, rate limits, request size limits, PostgreSQL connection pooling (the API opens one connection per request), bounded request/worker concurrency and backpressure, secret management, backup/restore verification, container scanning, durable tracing. Keep the database private. Use only synthetic/anonymized authorized data.
 
 ## AWS later
 

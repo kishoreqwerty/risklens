@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Cited, Job } from "../api/types";
 import { useApi } from "../auth";
-import { evidenceLabel, reasonExplanation } from "../format";
+import { evidenceLabel, formatDate, reasonExplanation } from "../format";
 import { Badge } from "./Badge";
 import { EvidenceItemView } from "./EvidenceItemView";
 
@@ -103,7 +103,16 @@ export function JobResult({ job, caseId }: { job: Job; caseId: string }) {
           treat the result as output of the older version.
         </p>
       ) : null}
-      {job.status === "queued" || job.status === "running" ? (
+      {(job.status === "queued" || job.status === "running") && job.waiting_reason ? (
+        <p className="warning" role="status">
+          {job.waiting_reason === "LEGACY_UNVERSIONED"
+            ? "Not run automatically: this question was created before versions were recorded, so no worker can tell which version it was asked for."
+            : `No running worker can run this job: it was requested for ${versionText(job.waiting_detail?.requested_versions)}, `
+              + `but the worker runs ${versionText(job.waiting_detail?.worker_versions)}.`}
+          {" "}An operator must deploy a matching worker or cancel the job
+          {job.waiting_since ? <span className="small"> (waiting since {formatDate(job.waiting_since)})</span> : null}.
+        </p>
+      ) : job.status === "queued" || job.status === "running" ? (
         <p className="muted" role="status">
           Waiting for the investigation worker…
           {job.requested_versions?.agent_version ? <span className="small"> Only a worker running{" "}
@@ -154,4 +163,8 @@ export function JobResult({ job, caseId }: { job: Job; caseId: string }) {
       ) : null}
     </div>
   );
+}
+
+function versionText(versions: Record<string, string> | null | undefined): string {
+  return versions?.agent_version ? `${versions.agent_version} / ${versions.prompt_version}` : "unknown versions";
 }

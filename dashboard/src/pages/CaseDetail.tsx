@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { ApiError } from "../api/client";
 import type { CaseEvidence, CaseView, DispositionAction, EvidenceItem, HistoryRecord, Job } from "../api/types";
-import { useApi } from "../auth";
+import { useApi, useAuth } from "../auth";
 import { Badge } from "../components/Badge";
 import { EvidenceItemView } from "../components/EvidenceItemView";
 import { JobResult } from "../components/JobResult";
@@ -195,6 +195,7 @@ function useJobs(caseId: string, kind: "investigation" | "question") {
 
 export function InvestigationPanel({ caseId, onFinished }: { caseId: string; onFinished: () => void }) {
   const api = useApi();
+  const canStart = useAuth().can("jobs:start");
   const { jobs, latest, busy, poll } = useJobs(caseId, "investigation");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -227,9 +228,11 @@ export function InvestigationPanel({ caseId, onFinished }: { caseId: string; onF
     <section className="card">
       <div className="section-head">
         <h2>Investigation</h2>
-        <button type="button" onClick={start} disabled={starting || busy || jobs.loading}>
-          {starting ? "Starting…" : busy ? "Investigation in progress" : latest ? "Request investigation" : "Start investigation"}
-        </button>
+        {canStart ? (
+          <button type="button" onClick={start} disabled={starting || busy || jobs.loading}>
+            {starting ? "Starting…" : busy ? "Investigation in progress" : latest ? "Request investigation" : "Start investigation"}
+          </button>
+        ) : <span className="muted small">Read-only role: you cannot start investigations</span>}
       </div>
       <p className="muted small">Investigations run asynchronously in a separate worker, read stored evidence only, and never change the decision or the case.
         Repeating the request for the same case and agent version returns the same job.</p>
@@ -244,6 +247,7 @@ export function InvestigationPanel({ caseId, onFinished }: { caseId: string; onF
 
 function QuestionsPanel({ caseId }: { caseId: string }) {
   const api = useApi();
+  const canAsk = useAuth().can("jobs:start");
   const { jobs, latest, busy: pending } = useJobs(caseId, "question");
   const [intent, setIntent] = useState("explain_decision");
   const [question, setQuestion] = useState("");
@@ -277,6 +281,7 @@ function QuestionsPanel({ caseId }: { caseId: string }) {
   return (
     <section className="card">
       <h2>Case questions</h2>
+      {!canAsk ? <p className="muted small">Read-only role: you can read answers but cannot ask questions.</p> : (
       <form className="question-form" onSubmit={submit}>
         <label className="inline">Intent
           <select value={intent} onChange={(e) => { setIntent(e.target.value); idempotencyKey.current = null; }}>
@@ -290,6 +295,7 @@ function QuestionsPanel({ caseId }: { caseId: string }) {
                onChange={(e) => { setQuestion(e.target.value); idempotencyKey.current = null; }} />
         <button type="submit" disabled={busy || pending || question.trim().length < 3}>{busy ? "Sending…" : "Ask"}</button>
       </form>
+      )}
       {error ? <ErrorView error={error} /> : null}
       {jobs.error ? <ErrorView error={jobs.error} onRetry={jobs.reload} /> : jobs.loading ? <Loading what="questions" />
         : shown.length === 0 ? <p className="muted">No questions yet.</p>
@@ -308,6 +314,7 @@ const ACTION_HELP: Record<DispositionAction, string> = {
 export function DispositionPanel({ item, refreshing = false, onChanged, onReload }: { item: CaseView; refreshing?: boolean;
   onChanged: () => void; onReload: () => void }) {
   const api = useApi();
+  const canDispose = useAuth().can("cases:dispose");
   const [busy, setBusy] = useState<DispositionAction | null>(null);
   const [note, setNote] = useState("");
   const [problem, setProblem] = useState<{ kind: "conflict" | "transition" | "error"; message: string } | null>(null);
@@ -344,9 +351,10 @@ export function DispositionPanel({ item, refreshing = false, onChanged, onReload
       <h2>Analyst disposition</h2>
       <p>
         Status <Badge value={item.case_status} /> · Label <Badge value={item.analyst_disposition ?? "unlabeled"} /> · version {item.version}
-        {item.disposition_by ? <span className="muted small"> · last labelled by {item.disposition_by} (merchant API key, not an individual)</span> : null}
+        {item.disposition_by ? <span className="muted small"> · last changed by {describeLabeller(item.disposition_by)}</span> : null}
       </p>
-      {item.allowed_actions.length === 0 ? <p className="muted">This case is closed; no further actions are allowed.</p> : (
+      {item.allowed_actions.length === 0 ? <p className="muted">This case is closed; no further actions are allowed.</p>
+        : !canDispose ? <p className="muted">Read-only role: you can review this case but cannot change its label or status.</p> : (
         <>
           <input aria-label="Note" className="note" maxLength={500} placeholder="Optional note (stored in the audit record)"
                  value={note} onChange={(e) => setNote(e.target.value)} />
@@ -370,12 +378,20 @@ export function DispositionPanel({ item, refreshing = false, onChanged, onReload
   );
 }
 
+/** disposition_by is "analyst:<email>" since Phase 7 and "merchant:<id>" for earlier (merchant-key) changes. */
+export function describeLabeller(value: string): string {
+  if (value.startsWith("analyst:")) return value.slice("analyst:".length);
+  if (value.startsWith("merchant:")) return `merchant API key ${value.slice("merchant:".length)} (no individual analyst recorded)`;
+  return value;
+}
+
 const EVENT_NAMES: Record<string, string> = {
   "decision.created": "Decision recorded",
   "investigation.requested": "Investigation requested", "investigation.started": "Investigation started",
   "investigation.finished": "Investigation finished",
   "question.requested": "Question asked", "question.started": "Question started", "question.finished": "Question answered",
   "case.disposition_changed": "Case updated",
+  "investigation.waiting": "Investigation not run by the current worker", "question.waiting": "Question not run by the current worker",
 };
 
 type Snapshot = { case_status?: string; analyst_disposition?: string | null; version?: number };
@@ -386,17 +402,21 @@ export function AuditEntry({ record }: { record: HistoryRecord }) {
   const name = EVENT_NAMES[record.event_type] ?? record.event_type;
   if (record.event_type !== "case.disposition_changed") {
     const status = typeof p.status === "string" ? p.status : null;
+    const reason = typeof p.reason === "string" && (record.event_type.endsWith(".waiting") || p.reason === "OPERATOR_CANCELLED")
+      ? p.reason : null;
+    const operator = (p.cancelled_by as { name?: string } | undefined)?.name;
     return (
       <li>
         <span className="muted small">{formatDate(record.created_at)}</span>{" "}
         <span title={record.event_type}>{name}</span>
         {status ? <> <Badge value={status} /></> : null}
+        {reason ? <span className="muted small"> · {reason}{operator ? ` by ${operator}` : ""}</span> : null}
       </li>
     );
   }
   const before = (p.previous ?? {}) as Snapshot;
   const after = (p.current ?? {}) as Snapshot;
-  const actor = (p.actor ?? {}) as { type?: string; merchant_id?: string; individual_identity?: string | null };
+  const actor = (p.actor ?? {}) as { type?: string; merchant_id?: string; individual_identity?: string | null; role?: string };
   const note = typeof p.note === "string" ? p.note.trim() : "";
   return (
     <li className="audit-change">
@@ -408,8 +428,9 @@ export function AuditEntry({ record }: { record: HistoryRecord }) {
         → {label(after.analyst_disposition ?? "unlabeled")}
       </div>
       <div className="small">
-        By: {actor.type === "merchant_api_key" ? `merchant API key (${actor.merchant_id ?? "merchant"})` : (actor.type ?? "unknown")}
-        {actor.individual_identity ? ` · ${actor.individual_identity}` : " · no individual analyst recorded"}
+        By: {actor.type === "analyst" ? `${actor.individual_identity ?? "analyst"} (${actor.role ?? "analyst"})`
+          : actor.type === "merchant_api_key" ? `merchant API key (${actor.merchant_id ?? "merchant"}) · no individual analyst recorded`
+          : (actor.type ?? "unknown")}
       </div>
       <div className="small">{note ? <>Note: <q className="note-text">{note}</q></> : <span className="muted">No note</span>}</div>
     </li>

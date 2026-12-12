@@ -159,17 +159,26 @@ class Worker:
         return self.process(job)
 
     def _report_incompatible(self, connection, compatible: dict):
-        """Log each waiting job this worker refuses because it was requested for other versions."""
+        """Record on each waiting job this worker refuses why it will not run it (shown by the API and
+        the dashboard, and appended once to the case's audit history), and log it once per process."""
         for row in jobs.incompatible_waiting(connection, compatible):
+            recorded = jobs.record_waiting(connection, row, compatible)
             if row["id"] in self.refused:
                 continue
             if len(self.refused) > 10000:
                 self.refused.clear()
             self.refused.add(row["id"])
-            obs.JOBS_REFUSED.labels("version_mismatch").inc()
-            log.warning("Not running %s job %s: requested for %s, but this worker runs %s. Rebuild and recreate "
-                        "the investigation worker from the same source as the API.", row["kind"], row["id"],
-                        row["requested_versions"], compatible)
+            reason = recorded or row["waiting_reason"] or "VERSION_MISMATCH"
+            obs.JOBS_REFUSED.labels("legacy_unversioned" if reason == "LEGACY_UNVERSIONED" else "version_mismatch").inc()
+            if reason == "LEGACY_UNVERSIONED":
+                log.warning("Not running question job %s: it was created before versions were recorded, so no "
+                            "worker can tell what it was requested for. An operator can cancel it "
+                            "(python -m investigation.admin cancel).", row["id"])
+            else:
+                log.warning("Not running %s job %s: requested for %s, but this worker runs %s. Rebuild and recreate "
+                            "the investigation worker from the same source as the API, or cancel the job "
+                            "(python -m investigation.admin cancel).", row["kind"], row["id"],
+                            row["requested_versions"], compatible)
 
     def process(self, job: dict) -> dict:
         """Run one claimed job inside a span whose parent is the trace context stored at creation."""

@@ -8,14 +8,17 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID, uuid4
 
+import httpx
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 from psycopg.types.json import Jsonb
 
+from app import auth as authz
 from app import cases
 from app.database import connect
 from app.model_policy import apply_policy
+from app.oidc import OIDCClient, SignInError
 from app.rules import Rules
 from app.schemas import (
     CaseView,
@@ -35,6 +38,7 @@ from observability import tracing
 
 # Version 2 adds decision.model_assessment and model_features. Version-1 events are kept as stored.
 EVENT_SCHEMA_VERSION = 2
+log = logging.getLogger("risklens.auth")
 
 
 def configure_logging():
@@ -83,12 +87,90 @@ def create_app(settings: Settings | None = None):
                 if status >= 500:
                     tracing.fail(current, "HTTP_5XX")
 
-    def merchant(x_api_key: Annotated[str | None, Header()] = None):
-        if x_api_key:
-            for merchant_id, expected in settings.merchant_api_keys.items():
-                if hmac.compare_digest(x_api_key.encode(), expected.encode()):
-                    return merchant_id
-        raise HTTPException(401, "Invalid API key")
+    # Authentication and permissions (app/auth.py): merchant API keys are service credentials;
+    # analysts sign in through OpenID Connect and act with a per-merchant role.
+    def database():
+        return connect(settings)
+
+    def principal_for(permission: str):
+        return authz.require(permission, settings, database)
+
+    def merchant_for(permission: str):
+        check = principal_for(permission)
+
+        def merchant_id(principal: Annotated[authz.Principal, Depends(check)]) -> str:
+            return principal.merchant_id
+
+        return merchant_id
+
+    oidc_state: dict = {}
+
+    def oidc() -> OIDCClient:
+        if "client" not in oidc_state:
+            oidc_state["client"] = OIDCClient(settings)
+        return oidc_state["client"]
+
+    app.state.set_oidc_http = lambda http: oidc_state.update(client=OIDCClient(settings, http))  # tests
+
+    # The state is also kept in a short-lived cookie so a callback is only accepted in the browser that
+    # started the sign-in (prevents login CSRF: a victim being signed in as an attacker via a forged link).
+    signin_cookie = f"{settings.session_cookie_name}_signin"
+
+    @app.get("/auth/login")
+    def sign_in(return_to: str = "/"):
+        """Redirect to the identity provider. 503 when analyst sign-in is not configured."""
+        try:
+            client = oidc()
+            with connect(settings) as connection:
+                url, state = client.login_url(connection, return_to)
+        except SignInError as error:
+            raise HTTPException(503, {"code": error.code, "message": "Analyst sign-in is not configured"}) from error
+        except httpx.HTTPError as error:
+            raise HTTPException(503, {"code": "PROVIDER_UNREACHABLE", "message": "Identity provider unreachable"}) from error
+        response = RedirectResponse(url, status_code=302)
+        response.set_cookie(signin_cookie, state, httponly=True, samesite="lax", secure=settings.session_cookie_secure,
+                            path="/", max_age=600)
+        return response
+
+    @app.get("/auth/callback")
+    def sign_in_callback(request: Request, state: str = "", code: str = "", error: str = ""):
+        """Finish sign-in. Failures redirect to the dashboard with a short code, never provider details."""
+        if error or not code or not state:
+            return RedirectResponse("/?sign_in_error=PROVIDER_REFUSED", status_code=302)
+        started_here = request.cookies.get(signin_cookie, "")
+        if not hmac.compare_digest(started_here.encode(), state.encode()):
+            log.warning("Analyst sign-in refused: state not started in this browser")
+            return RedirectResponse("/?sign_in_error=INVALID_STATE", status_code=302)
+        try:
+            with connect(settings) as connection:
+                identity, return_to = oidc().finish(connection, code, state)
+                token, _ = authz.create_session(connection, settings, **identity)
+        except SignInError as failure:
+            log.warning("Analyst sign-in refused: %s", failure.code)
+            return RedirectResponse(f"/?sign_in_error={failure.code}", status_code=302)
+        response = RedirectResponse(return_to, status_code=302)
+        response.delete_cookie(signin_cookie, path="/")
+        response.set_cookie(settings.session_cookie_name, token, httponly=True, samesite="lax",
+                            secure=settings.session_cookie_secure, path="/",
+                            max_age=settings.session_absolute_hours * 3600)
+        log.info("Analyst signed in (subject hash %s)", authz.token_hash(identity["subject"])[:12])
+        return response
+
+    @app.post("/auth/logout")
+    def sign_out(request: Request):
+        """Revoke the session (CSRF token required when a session exists) and clear the cookie."""
+        token = request.cookies.get(settings.session_cookie_name)
+        if token:
+            with connect(settings) as connection:
+                session = authz.load_session(connection, settings, token)
+                if session is not None:
+                    sent = request.headers.get(authz.CSRF_HEADER, "")
+                    if not hmac.compare_digest(sent.encode(), session["csrf_token"].encode()):
+                        raise HTTPException(403, {"code": "CSRF", "message": "Missing or invalid CSRF token"})
+                    authz.revoke_session(connection, token, "logout")
+        response = JSONResponse({"signed_out": True})
+        response.delete_cookie(settings.session_cookie_name, path="/")
+        return response
 
     @app.exception_handler(psycopg.OperationalError)
     @app.exception_handler(psycopg.errors.QueryCanceled)
@@ -125,7 +207,7 @@ def create_app(settings: Settings | None = None):
     def submit(
         transaction: TransactionInput,
         response: Response,
-        merchant_id: Annotated[str, Depends(merchant)],
+        merchant_id: Annotated[str, Depends(merchant_for("transactions:submit"))],
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")],
     ):
         payload = transaction.model_dump(mode="json")
@@ -222,7 +304,7 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(409, "External transaction ID already exists for this merchant") from error
 
     @app.get("/v1/transactions/{transaction_id}", response_model=Decision)
-    def get_transaction(transaction_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_transaction(transaction_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("transactions:read"))]):
         with connect(settings) as connection:
             record = connection.execute(
                 "SELECT decision FROM transactions WHERE id=%s AND merchant_id=%s",
@@ -234,7 +316,7 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/v1/transactions", response_model=list[Decision])
     def list_transactions(
-        merchant_id: Annotated[str, Depends(merchant)],
+        merchant_id: Annotated[str, Depends(merchant_for("transactions:read"))],
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
     ):
@@ -262,15 +344,29 @@ def create_app(settings: Settings | None = None):
         return case
 
     @app.get("/v1/whoami")
-    def whoami(merchant_id: Annotated[str, Depends(merchant)]):
-        """What the API key identifies: a merchant only, never an individual analyst."""
-        return {"merchant_id": merchant_id, "identity": "merchant API key",
-                "individual_identity": None, "roles": None,
-                "note": "Authentication identifies the merchant only; analyst identity and roles are not implemented."}
+    def whoami(request: Request):
+        """The caller: a merchant service key, or a signed-in analyst with memberships, the CSRF token for
+        unsafe requests and the session's expiry. 401 when not signed in or the session expired."""
+        token = request.cookies.get(settings.session_cookie_name)
+        if token and not request.headers.get("X-API-Key"):
+            with connect(settings) as connection:
+                session = authz.load_session(connection, settings, token)
+                if session is None:
+                    raise HTTPException(401, {"code": "SESSION_EXPIRED", "message": "Session expired or signed out"})
+                member_of = authz.memberships(connection, session["issuer"], session["email"])
+            return {"identity": "analyst", "email": session["email"], "name": session["name"],
+                    "subject": session["subject"], "issuer": session["issuer"], "memberships": member_of,
+                    "permissions": {role: sorted(p for p, allowed in authz.PERMISSIONS.items() if role in allowed)
+                                    for role in authz.ROLES},
+                    "csrf_token": session["csrf_token"], **authz.session_expiry(session, settings)}
+        principal, _ = authz.authenticate(request, settings, database)
+        return {"identity": "merchant API key", "merchant_id": principal.merchant_id, "individual_identity": None,
+                "note": "A service credential for ingestion and automation; it is not an analyst identity and "
+                        "cannot record dispositions."}
 
     @app.get("/v1/overview")
     def get_overview(
-        merchant_id: Annotated[str, Depends(merchant)],
+        merchant_id: Annotated[str, Depends(merchant_for("data:read"))],
         start: Annotated[datetime | None, Query(alias="from")] = None,
         end: Annotated[datetime | None, Query(alias="to")] = None,
     ):
@@ -281,7 +377,7 @@ def create_app(settings: Settings | None = None):
     @app.get("/v1/transaction-summaries", response_model=list[TransactionSummary])
     def list_transaction_summaries(
         response: Response,
-        merchant_id: Annotated[str, Depends(merchant)],
+        merchant_id: Annotated[str, Depends(merchant_for("data:read"))],
         decision: Annotated[str | None, Query(pattern="^(allow|review|block)$")] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=10000)] = 0,
@@ -296,7 +392,7 @@ def create_app(settings: Settings | None = None):
     @app.get("/v1/cases", response_model=list[CaseView])
     def list_cases(
         response: Response,
-        merchant_id: Annotated[str, Depends(merchant)],
+        merchant_id: Annotated[str, Depends(merchant_for("data:read"))],
         status: Annotated[str | None, Query(pattern="^(open|in_review|escalated|closed)$")] = None,
         decision: Annotated[str | None, Query(pattern="^(review|block)$")] = None,
         disposition: Annotated[str | None, Query(
@@ -315,7 +411,7 @@ def create_app(settings: Settings | None = None):
         return rows
 
     @app.get("/v1/cases/{case_id}", response_model=CaseView)
-    def get_case(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_case(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         with connect(settings) as connection:
             row = cases.get_case(connection, merchant_id, case_id)
         if row is None:
@@ -323,7 +419,7 @@ def create_app(settings: Settings | None = None):
         return row
 
     @app.get("/v1/cases/{case_id}/evidence")
-    def get_case_evidence(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_case_evidence(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         """The same read-only evidence the investigation tools return, scoped to this merchant.
         decision_time items were stored with the decision; retrieved_now items are read now."""
         with connect(settings) as connection:
@@ -338,7 +434,7 @@ def create_app(settings: Settings | None = None):
                 }
 
     @app.get("/v1/cases/{case_id}/history")
-    def get_case_history(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_case_history(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         with connect(settings) as connection:
             records = cases.history(connection, merchant_id, case_id)
         if records is None:
@@ -346,11 +442,13 @@ def create_app(settings: Settings | None = None):
         return records
 
     @app.post("/v1/cases/{case_id}/disposition", response_model=CaseView)
-    def set_disposition(case_id: UUID, body: DispositionRequest, merchant_id: Annotated[str, Depends(merchant)]):
+    def set_disposition(case_id: UUID, body: DispositionRequest,
+                        principal: Annotated[authz.Principal, Depends(principal_for("cases:dispose"))]):
+        merchant_id = principal.merchant_id
         with connect(settings) as connection:
             try:
                 row = cases.apply_disposition(connection, merchant_id, case_id, body.action, body.expected_version,
-                                              body.note)
+                                              body.note, actor=principal.actor(), actor_label=principal.label())
             except cases.VersionConflict as conflict:
                 raise HTTPException(409, {"code": "VERSION_CONFLICT", "message": str(conflict),
                                           "current_version": conflict.current["version"]}) from conflict
@@ -361,19 +459,19 @@ def create_app(settings: Settings | None = None):
         return row
 
     @app.get("/v1/cases/{case_id}/investigations", response_model=list[InvestigationView])
-    def list_investigations(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def list_investigations(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         with connect(settings) as connection:
             owned_case(connection, merchant_id, case_id)
             return [job_view(r) for r in jobs.list_jobs(connection, merchant_id, case_id, "investigation")]
 
     @app.get("/v1/cases/{case_id}/questions", response_model=list[InvestigationView])
-    def list_questions(case_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def list_questions(case_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         with connect(settings) as connection:
             owned_case(connection, merchant_id, case_id)
             return [job_view(r) for r in jobs.list_jobs(connection, merchant_id, case_id, "question")]
 
     @app.get("/v1/cases/{case_id}/jobs/{job_id}/evidence")
-    def get_job_evidence(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_job_evidence(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         """Evidence exactly as the run's tools returned it (snapshot stored when the job finished)."""
         with connect(settings) as connection:
             row = connection.execute(
@@ -387,17 +485,19 @@ def create_app(settings: Settings | None = None):
                                                           "(job finished before snapshots were stored)."}
 
     @app.post("/v1/cases/{case_id}/investigations", response_model=InvestigationView, status_code=202)
-    def start_investigation(case_id: UUID, response: Response, merchant_id: Annotated[str, Depends(merchant)]):
+    def start_investigation(case_id: UUID, response: Response,
+                            principal: Annotated[authz.Principal, Depends(principal_for("jobs:start"))]):
+        merchant_id = principal.merchant_id
         with connect(settings) as connection:
             case = owned_case(connection, merchant_id, case_id)
             row, created = jobs.create_job(connection, merchant_id, case, "investigation",
-                                           jobs.investigation_dedup_key(case_id), None)
+                                           jobs.investigation_dedup_key(case_id), None, actor=principal.actor())
         if not created:
             response.status_code = 200
         return job_view(row)
 
     @app.get("/v1/cases/{case_id}/investigations/{job_id}", response_model=InvestigationView)
-    def get_investigation(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_investigation(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         with connect(settings) as connection:
             row = jobs.get_job(connection, merchant_id, case_id, job_id, "investigation")
         if row is None:
@@ -409,14 +509,16 @@ def create_app(settings: Settings | None = None):
         case_id: UUID,
         body: CaseQuestion,
         response: Response,
-        merchant_id: Annotated[str, Depends(merchant)],
+        principal: Annotated[authz.Principal, Depends(principal_for("jobs:start"))],
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")],
     ):
+        merchant_id = principal.merchant_id
         with connect(settings) as connection:
             case = owned_case(connection, merchant_id, case_id)
             try:
                 row, created = jobs.create_job(connection, merchant_id, case, "question",
-                                               f"question:{idempotency_key}", body.model_dump())
+                                               f"question:{idempotency_key}", body.model_dump(),
+                                               actor=principal.actor())
             except jobs.Conflict as error:
                 raise HTTPException(409, str(error)) from error
         if not created:
@@ -424,7 +526,7 @@ def create_app(settings: Settings | None = None):
         return job_view(row)
 
     @app.get("/v1/cases/{case_id}/questions/{job_id}", response_model=InvestigationView)
-    def get_question(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant)]):
+    def get_question(case_id: UUID, job_id: UUID, merchant_id: Annotated[str, Depends(merchant_for("data:read"))]):
         with connect(settings) as connection:
             row = jobs.get_job(connection, merchant_id, case_id, job_id, "question")
         if row is None:

@@ -132,25 +132,71 @@ def read_topic(stack, expected: int, timeout: float = 30):
 
 
 def consume(module, stack, messages: int, timeout: float = 60, **options):
-    """Run a consumer until it processed `messages` messages (bounded by a watchdog)."""
+    """Run a consumer until it processed `messages` messages, bounded by a watchdog.
+
+    Fails with a diagnostic (instead of returning short) if the watchdog stopped it first, so a
+    slow broker shows up here rather than as a confusing assertion later."""
     stop = threading.Event()
     watchdog = threading.Timer(timeout, stop.set)
     watchdog.start()
+    started = time.monotonic()
     try:
-        return module.run(stack.streaming, stop, max_messages=messages, **options)
+        totals = module.run(stack.streaming, stop, max_messages=messages, **options)
     finally:
         watchdog.cancel()
+    assert totals["processed"] >= messages, (
+        f"{module.__name__} processed {totals['processed']} of {messages} messages before the {timeout:.0f}s watchdog "
+        f"({time.monotonic() - started:.1f}s elapsed); totals={totals}, unpublished={our_pending(stack)}")
+    return totals
 
 
-def advance_watermarks(stack, polls: int = 25):
-    """Let an idle feature worker mark fully consumed partitions as caught up."""
-    stop = threading.Event()
-    watchdog = threading.Timer(60, stop.set)
-    watchdog.start()
+def watermarks_ms(stack) -> dict[int, int]:
+    raw = stack.redis.hgetall(f"{stack.streaming.feature_store_prefix}:watermark")
+    return {int(k): int(v) for k, v in raw.items()}
+
+
+def advance_watermarks(stack, timeout: float = 60):
+    """Run an idle feature worker until every partition's watermark makes our published events usable.
+
+    Readiness condition, not a poll count: the request path treats an event as possibly in flight
+    unless it was published before watermark - grace (feature_watermark_grace_seconds, default 1 s),
+    so this waits until every partition reports a watermark after max(now, last publication + grace).
+    An idle worker only reports partitions it has been assigned, and joining the consumer group can
+    take seconds on a loaded broker. Earlier this helper stopped after 25 empty polls whether or not
+    the worker had been assigned anything, which could silently leave old watermarks behind."""
+    grace_ms = int(Settings.model_fields["feature_watermark_grace_seconds"].default * 1000)
+    published = stack.query("SELECT max(published_at) AS at FROM outbox_events WHERE merchant_id = ANY(%s)",
+                            (stack.merchants,))[0]["at"]
+    since_ms = int(time.time() * 1000)
+    if published is not None:
+        since_ms = max(since_ms, int(published.timestamp() * 1000) + grace_ms + 1)
+    stop, outcome = threading.Event(), {}
+
+    def work():
+        try:
+            outcome["totals"] = features.run(stack.streaming, stop)
+        except Exception as error:  # noqa: BLE001 - reported below with the diagnostics
+            outcome["error"] = error
+
+    thread = threading.Thread(target=work, daemon=True)
+    started = time.monotonic()
+    thread.start()
     try:
-        return features.run(stack.streaming, stop, idle_exit_polls=polls)
+        while time.monotonic() - started < timeout and thread.is_alive():
+            current = watermarks_ms(stack)
+            if all(current.get(p, 0) >= since_ms for p in range(PARTITIONS)):
+                break
+            time.sleep(0.05)
     finally:
-        watchdog.cancel()
+        stop.set()
+        thread.join(30)
+    current = watermarks_ms(stack)
+    behind = {p: current.get(p) for p in range(PARTITIONS) if current.get(p, 0) < since_ms}
+    assert not behind and "error" not in outcome and not thread.is_alive(), (
+        f"watermarks not advanced within {timeout:.0f}s ({time.monotonic() - started:.1f}s elapsed): "
+        f"partitions behind={behind} (ms, wanted >= {since_ms}), worker still running 30 s after stop={thread.is_alive()}, "
+        f"worker error={outcome.get('error')!r}, totals={outcome.get('totals')}")
+    return outcome["totals"]
 
 
 def cases_for(stack):
@@ -382,11 +428,19 @@ def test_redis_features_match_postgres_with_late_and_same_second_events(stack):
 
 
 def test_redis_source_fallbacks_are_explicit(stack):
-    app = stack.make_app(feature_source="redis")
+    # This test is about freshness rules, not Redis latency, so it gives request-time Redis reads an
+    # explicit 2 s budget. With the 100 ms default, one CI run on a loaded host got
+    # FEATURE_STORE_UNAVAILABLE here: correct product behaviour (see
+    # test_slow_redis_falls_back_within_the_request_budget), but not what this test checks.
+    app = stack.make_app(feature_source="redis", redis_timeout_ms=2000)
 
     def assessment(**fields):
         body = stack.post(app, **fields)
         return body["decision"], body["model_assessment"]
+
+    def outcome(**fields):
+        result = assessment(**fields)[1]
+        return result["status"], result["fallback_reason"]
 
     now = datetime.now(UTC)
     decision, result = assessment(amount_minor=90000, occurred_at=now - timedelta(minutes=3))
@@ -395,28 +449,51 @@ def test_redis_source_fallbacks_are_explicit(stack):
     assert result["fraud_probability"] is None and result["feature_source"] == "redis"
 
     stack.store.set_marker({"test": True})
-    assert assessment(occurred_at=now - timedelta(minutes=2))[1]["fallback_reason"] == "FEATURE_WATERMARK_MISSING"
+    assert outcome(occurred_at=now - timedelta(minutes=2)) == ("stale_features", "FEATURE_WATERMARK_MISSING")
     for partition in range(PARTITIONS):
         stack.store.set_watermark(partition, int(time.time() * 1000))
     # acct-1 has earlier committed events that were never published or applied.
-    assert assessment(occurred_at=now - timedelta(minutes=1))[1]["fallback_reason"] == "FEATURE_PIPELINE_BEHIND"
+    assert outcome(occurred_at=now - timedelta(minutes=1)) == ("stale_features", "FEATURE_PIPELINE_BEHIND")
     # Same-second events are not history, so they cannot make the pipeline "behind".
     same_second = stack.post(app, account_id="solo", occurred_at=now)
     stack.post(app, account_id="solo", occurred_at=now)
-    assert same_second["model_assessment"]["status"] == "scored"
+    assert (same_second["model_assessment"]["status"], same_second["model_assessment"]["fallback_reason"]) == \
+        ("scored", None)
 
     publish(stack)
     consume(features, stack, 5)  # the five transactions posted above
     advance_watermarks(stack)
-    assert assessment(account_id="fresh-account")[1]["status"] == "scored"
+    assert outcome(account_id="fresh-account") == ("scored", None)
 
     # Retention: a transaction older than the account's newest event minus the late margin.
     old = datetime.now(UTC) - timedelta(days=40)
-    assert assessment(occurred_at=old)[1]["fallback_reason"] == "OUTSIDE_FEATURE_RETENTION"
+    assert outcome(occurred_at=old) == ("invalid_features", "OUTSIDE_FEATURE_RETENTION")
 
     unreachable = stack.make_app(feature_source="redis", redis_url="redis://127.0.0.1:1/0", redis_timeout_ms=50)
     body = stack.post(unreachable, account_id="any")
     assert body["model_assessment"]["fallback_reason"] == "FEATURE_STORE_UNAVAILABLE"
+
+
+def test_slow_redis_falls_back_within_the_request_budget(stack):
+    """A Redis that accepts connections but does not answer (an overloaded or paused server) costs a
+    request at most about the configured budget and yields an explicit rule-only fallback."""
+    import socket
+
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(16)  # accepts (via the backlog) and never replies
+    try:
+        port = silent.getsockname()[1]
+        app = stack.make_app(feature_source="redis", redis_url=f"redis://127.0.0.1:{port}/0", redis_timeout_ms=100)
+        started = time.monotonic()
+        body = stack.post(app, account_id="any", amount_minor=90000)
+        elapsed = time.monotonic() - started
+    finally:
+        silent.close()
+    assert (body["model_assessment"]["status"], body["model_assessment"]["fallback_reason"]) == \
+        ("stale_features", "FEATURE_STORE_UNAVAILABLE")
+    assert body["decision"] == "allow"  # rules only
+    assert elapsed < 2.0, f"request took {elapsed:.2f}s with a 100 ms Redis budget"
 
 
 def test_redis_restart_rebuilds_from_postgres(stack):
@@ -504,11 +581,21 @@ def test_concurrent_same_account_transactions(stack):
 
 
 def test_redis_loss_while_events_arrive_rebuilds_and_catches_up(stack):
-    stop = threading.Event()
-    publisher_thread = threading.Thread(target=publisher.run, args=(stack.streaming, stop))
-    worker_thread = threading.Thread(target=features.run, args=(stack.streaming, stop))
+    stop, errors = threading.Event(), {}
+
+    def capture(name, target):
+        def run():
+            try:
+                target(stack.streaming, stop)
+            except Exception as error:  # noqa: BLE001 - reported in the assertion below
+                errors[name] = error
+        return threading.Thread(target=run, name=name, daemon=True)  # a stuck client call must not hang pytest
+
+    publisher_thread = capture("publisher", publisher.run)
+    worker_thread = capture("feature_worker", features.run)
     publisher_thread.start()
     worker_thread.start()
+    reached = False
     try:
         app = stack.make_app(model_bundle_path=None)
         base = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
@@ -523,12 +610,19 @@ def test_redis_loss_while_events_arrive_rebuilds_and_catches_up(stack):
             applied = sum(int(stack.store.account_meta(stack.merchants[0], f"acct-{a}").get("applied", 0))
                           for a in range(5))
             if our_pending(stack) == 0 and stack.store.marker() and applied >= 60:
+                reached = True
+                break
+            if errors:
                 break
             time.sleep(0.5)
     finally:
         stop.set()
         publisher_thread.join(30)
         worker_thread.join(30)
+    assert not publisher_thread.is_alive() and not worker_thread.is_alive(), "a consumer thread did not stop in 30 s"
+    assert reached and not errors, (
+        f"pipeline did not catch up: errors={errors!r}, unpublished={our_pending(stack)}, marker={stack.store.marker()}, "
+        f"publisher alive={publisher_thread.is_alive()}, worker alive={worker_thread.is_alive()}")
     marker = stack.store.marker()
     assert marker is not None and marker["rows"] >= 31  # rebuilt from PostgreSQL after the loss
     probe = base + timedelta(hours=2)
@@ -575,8 +669,10 @@ def test_idle_partitions_stay_fresh_while_other_partitions_are_busy(stack):
     # Regression: watermarks of idle partitions must advance even when the worker never
     # sees an empty poll because another partition receives continuous traffic.
     stop = threading.Event()
-    threads = [threading.Thread(target=publisher.run, args=(stack.streaming, stop)),
-               threading.Thread(target=features.run, args=(stack.streaming, stop))]
+    # Daemon threads: one run hung at interpreter exit on a feature-worker thread blocked in a synchronous
+    # offset commit (see docs/STATUS.md, Phase 7); the assertion below reports that instead.
+    threads = [threading.Thread(target=publisher.run, args=(stack.streaming, stop), daemon=True),
+               threading.Thread(target=features.run, args=(stack.streaming, stop), daemon=True)]
     for thread in threads:
         thread.start()
     try:
@@ -592,6 +688,7 @@ def test_idle_partitions_stay_fresh_while_other_partitions_are_busy(stack):
         stop.set()
         for thread in threads:
             thread.join(30)
+    assert not any(thread.is_alive() for thread in threads), "a streaming thread did not stop within 30 s of stop"
     assert sorted(watermarks) == list(range(PARTITIONS))
     assert min(watermarks.values()) > started * 1000  # every partition reported during the traffic
 
@@ -609,7 +706,11 @@ def test_disposition_feedback_goes_to_its_own_topic(stack):
         cases.reconcile(database.get(), stack.merchants[0])
         case_id = stack.query("SELECT id FROM review_cases WHERE merchant_id=%s", (stack.merchants[0],))[0]["id"]
         with connect(stack.base) as connection:
-            case_logic.apply_disposition(connection, stack.merchants[0], case_id, "confirm_fraud", 1, None)
+            actor = {"type": "analyst", "merchant_id": stack.merchants[0], "role": "analyst",
+                     "issuer": "https://idp.risklens.test", "subject": "sub-1", "email": "ana@risklens.test",
+                     "individual_identity": "ana@risklens.test"}
+            case_logic.apply_disposition(connection, stack.merchants[0], case_id, "confirm_fraud", 1, None,
+                                         actor=actor, actor_label="analyst:ana@risklens.test")
     finally:
         database.close()
     publish(stack)
@@ -629,6 +730,7 @@ def test_disposition_feedback_goes_to_its_own_topic(stack):
     event = json.loads(message.value())
     assert (event["event_type"], event["action"], event["current"]["analyst_disposition"]) == (
         "case.disposition_changed", "confirm_fraud", "confirmed_fraud")
+    assert event["actor"]["individual_identity"] == "ana@risklens.test"
     assert message.key() == partition_key(stack.merchants[0], "acct-1")
     assert our_pending(stack) == 0
 
@@ -688,3 +790,102 @@ def test_publication_failures_are_counted_and_retried(stack):
     publish(stack)  # the real topic: the same rows are retried and published
     assert our_pending(stack) == 0
     assert sample("risklens_outbox_published_total", {"event_type": "transaction.decided"}) >= published_before + 3
+
+
+# ---- Fault injection: dependency timeouts in housekeeping -------------------------------------
+
+
+def test_watermark_lookup_timeouts_do_not_stop_the_feature_worker(stack, monkeypatch):
+    """Reproduces a CI failure seen under host load: the high-watermark lookup timed out inside the
+    idle tick and the KafkaException escaped the consumer loop, killing the feature worker (in tests
+    nothing restarts it). Now the tick is skipped, counted, and the watermark left unchanged."""
+    from confluent_kafka import KafkaError, KafkaException
+
+    failures = {"left": 3}
+
+    created = {"admins": 0}
+
+    class SlowBrokerAdmin(features.AdminClient):
+        def __init__(self, *args, **kwargs):
+            created["admins"] += 1
+            super().__init__(*args, **kwargs)
+
+        def list_offsets(self, *args, **kwargs):
+            if failures["left"] > 0:
+                failures["left"] -= 1
+                raise KafkaException(KafkaError(KafkaError._TIMED_OUT, "Failed to list offsets"))
+            return super().list_offsets(*args, **kwargs)
+
+    monkeypatch.setattr(features, "AdminClient", SlowBrokerAdmin)
+    app = stack.make_app()
+    for i in range(3):
+        stack.post(app, account_id=f"acct-{i}")
+    publish(stack)
+    totals = advance_watermarks(stack)  # fails with diagnostics if the worker died
+    assert failures["left"] == 0 and totals["watermark_tick_failures"] >= 1
+    assert created["admins"] >= 2  # a failed lookup discards the admin client (stale metadata)
+    # The same worker applied all three events despite the skipped ticks.
+    history = sum(len(stack.store.history(stack.merchants[0], f"acct-{i}", datetime.now(UTC) + timedelta(minutes=1),
+                                          100).history) for i in range(3))
+    assert history == 3
+
+
+def test_watermark_tick_makes_no_offset_requests_on_the_consumer_connection(stack):
+    """Phase 7 reliability check: after a 10 s Kafka pause, per-partition uncached
+    get_watermark_offsets calls on the consumer (queued behind its fetch long-polls) every second
+    under traffic cut the feature worker to about one message per 4 s. The tick now reads high
+    watermarks with one admin request and uses only the consumer's local position."""
+    from streaming.features import FeatureWorker
+
+    app = stack.make_app()
+    stack.post(app, account_id="acct-1")
+    publish(stack)
+    consume(features, stack, 1)
+
+    class NoOffsetRequests:
+        def __init__(self, real):
+            self.real = real
+
+        def assignment(self):
+            return self.real.assignment()
+
+        def position(self, partitions):
+            return self.real.position(partitions)
+
+        def committed(self, partitions, timeout):
+            return self.real.committed(partitions, timeout=timeout)
+
+        def get_watermark_offsets(self, *args, **kwargs):
+            raise AssertionError("uncached offset request on the consumer's connection")
+
+    real = Consumer({"bootstrap.servers": stack.streaming.kafka_bootstrap_servers,
+                     "group.id": stack.streaming.feature_consumer_group, "enable.auto.commit": False})
+    real.assign([TopicPartition(stack.streaming.kafka_topic, p) for p in range(PARTITIONS)])
+    worker = FeatureWorker(stack.streaming, stack.store, None)
+    stack.redis.delete(f"{stack.streaming.feature_store_prefix}:watermark")
+    try:
+        worker.on_tick(NoOffsetRequests(real))
+    finally:
+        real.close()
+    assert worker.tick_failures == 0
+    assert sorted(watermarks_ms(stack)) == list(range(PARTITIONS))  # every caught-up partition reported
+
+
+def test_watermark_tick_with_redis_down_leaves_watermarks_unchanged():
+    """Unit level: a Redis error during housekeeping is counted and nothing is written."""
+    import redis as redis_module
+
+    from streaming.features import FeatureWorker
+
+    class DownStore:
+        writes = 0
+
+        def marker(self):
+            raise redis_module.ConnectionError("down")
+
+        def set_watermark(self, *_):
+            DownStore.writes += 1
+
+    worker = FeatureWorker(None, DownStore(), None)
+    worker.on_tick(consumer=None)
+    assert worker.tick_failures == 1 and DownStore.writes == 0

@@ -69,6 +69,16 @@ CONSUMER_MESSAGES = Counter("risklens_consumer_messages_total", "Consumer messag
                             ["consumer", "result"])
 CONSUMER_LAG = Gauge("risklens_consumer_lag_messages", "High watermark minus position, summed over assigned "
                      "partitions", ["consumer"])
+CONSUMER_RECREATED = Counter("risklens_consumer_recreated_total",
+                             "Consumers abandoned and recreated because their group coordinator stayed lost",
+                             ["consumer"])
+COMMIT_FAILURES = Counter("risklens_consumer_commit_failures_total",
+                          "Asynchronous offset commits that failed (messages are redelivered and deduplicated)",
+                          ["consumer"])
+WATERMARK_TICK_FAILURES = Counter(
+    "risklens_feature_watermark_tick_failures_total",
+    "Watermark housekeeping ticks skipped because Kafka or Redis did not answer (watermark left unchanged)",
+    ["dependency"])
 CONSUMERS = ("case_consumer", "feature_worker")  # the CONSUMER names in streaming/cases.py and features.py
 
 
@@ -83,7 +93,12 @@ def consumer_lag(consumer) -> int | None:
     committed = None
     total = 0
     for tp in consumer.position(assignment):
-        low, high = consumer.get_watermark_offsets(tp, timeout=2, cached=False)
+        # Cached: the high watermark from the latest fetch response, no broker request. Uncached
+        # lookups queue behind the consumer's fetch long-polls and stalled consumption after a Kafka
+        # outage (Phase 7 reliability check). A metric may be slightly stale; scoring never uses it.
+        low, high = consumer.get_watermark_offsets(tp, cached=True)
+        if high < 0:  # not fetched yet: unknown, not zero
+            continue
         offset = tp.offset
         if offset < 0:
             if committed is None:
@@ -213,8 +228,8 @@ class DatabaseCollector:
 
             mismatch = GaugeMetricFamily(
                 "risklens_investigation_version_mismatch_jobs",
-                "Jobs whose requested versions differ from this API's (waiting) or from the versions that ran them "
-                "(executed)", labels=["state"])
+                "Jobs whose requested versions differ from this API's, or legacy unversioned questions, still waiting "
+                "(waiting); or jobs that ran under other versions than requested (executed)", labels=["state"])
             row = connection.execute(
                 "SELECT count(*) FILTER (WHERE status = 'queued' AND NOT " + COMPATIBLE + ") AS waiting, "
                 "count(*) FILTER (WHERE status IN ('completed', 'incomplete', 'failed') AND versions ? 'agent_version' "

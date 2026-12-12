@@ -29,6 +29,7 @@ Run: python -m streaming.features [--rebuild]
 """
 
 import argparse
+import concurrent.futures
 import json
 import logging
 import math
@@ -37,8 +38,10 @@ import threading
 import time
 from datetime import UTC, datetime
 
+import psycopg
 import redis
-from confluent_kafka import TIMESTAMP_LOG_APPEND_TIME, TopicPartition
+from confluent_kafka import TIMESTAMP_LOG_APPEND_TIME, IsolationLevel, KafkaException, TopicPartition
+from confluent_kafka.admin import AdminClient, OffsetSpec
 from psycopg.rows import dict_row
 
 from app.feature_store import RedisFeatureStore
@@ -103,6 +106,8 @@ class FeatureWorker:
         self.max_rows = max_rows
         self.last_applied_ms: dict[int, int] = {}
         self.rebuilds = 0
+        self.tick_failures = 0
+        self._admin = None  # created on first tick
 
     def ensure_initialized(self):
         if self.store.marker() is None:
@@ -167,19 +172,72 @@ class FeatureWorker:
         """Advance watermarks for assigned partitions this worker has fully consumed.
 
         Runs on idle polls and periodically under traffic (see run_consumer), so a quiet
-        partition keeps reporting while other partitions are busy."""
+        partition keeps reporting while other partitions are busy.
+
+        Housekeeping must never stop consumption: if Kafka (offset lookups), Redis or PostgreSQL
+        (a rebuild) does not answer, the tick is skipped and the watermark stays where it was. Requests then see an
+        older watermark, which can only make them fall back (stale_features), never use
+        incomplete history. Each skip is logged and counted
+        (risklens_feature_watermark_tick_failures_total)."""
+        try:
+            self._advance_watermarks(consumer)
+        except (KafkaException, concurrent.futures.TimeoutError) as error:
+            # Recreate the admin client next tick: after a broker outage its cached metadata can carry a
+            # stale leader epoch, and every lookup then failed with FENCED_LEADER_EPOCH indefinitely
+            # (Phase 7 reliability check).
+            self._admin = None
+            self._tick_failed("kafka", error)
+        except redis.RedisError as error:
+            self._tick_failed("redis", error)
+        except psycopg.OperationalError as error:  # rebuilding an uninitialized store reads PostgreSQL
+            self._tick_failed("postgres", error)
+
+    def _tick_failed(self, dependency: str, error: Exception):
+        self.tick_failures += 1
+        obs.WATERMARK_TICK_FAILURES.labels(dependency).inc()
+        log.warning("Watermark tick skipped (%s did not answer: %s); watermark unchanged", dependency, error)
+
+    def _advance_watermarks(self, consumer):
+        """Fully consumed partitions (position >= high watermark) report a watermark taken before the
+        high watermarks were read, so it can only be conservative.
+
+        The high watermarks come from one batched ListOffsets request on a separate admin connection.
+        Phase 7: these used to be per-partition consumer.get_watermark_offsets(cached=False) calls, which
+        share the consumer's broker connection and queue behind its fetch long-polls (librdkafka logs
+        "held back by preceding FetchRequest"). After a 10 s Kafka pause in the reliability check, six
+        such calls per tick, every second under traffic, cut the worker to about one message per 4 s and
+        it did not catch up. The cached high watermark is not used: it can predate observed_ms."""
         if self.store.marker() is None:
             self.ensure_initialized()
             return
-        for assigned in consumer.assignment():
-            observed_ms = int(time.time() * 1000)
-            _low, high = consumer.get_watermark_offsets(assigned, timeout=5, cached=False)
-            position = consumer.position([TopicPartition(assigned.topic, assigned.partition)])[0].offset
-            if position < 0:
-                committed = consumer.committed([TopicPartition(assigned.topic, assigned.partition)], timeout=5)
-                position = committed[0].offset if committed and committed[0].offset >= 0 else _low
-            if position >= high:
-                self.store.set_watermark(assigned.partition, observed_ms)
+        assignment = consumer.assignment()
+        if not assignment:
+            return
+        observed_ms = int(time.time() * 1000)
+        if self._admin is None:
+            self._admin = AdminClient({"bootstrap.servers": self.settings.kafka_bootstrap_servers})
+        futures = self._admin.list_offsets(
+            {TopicPartition(tp.topic, tp.partition): OffsetSpec.latest() for tp in assignment},
+            isolation_level=IsolationLevel.READ_UNCOMMITTED, request_timeout=5)  # latest = high watermark
+        highs = {(tp.topic, tp.partition): future.result(timeout=10).offset for tp, future in futures.items()}
+        offsets, unknown = {}, []
+        for position in consumer.position(list(assignment)):  # local state, no request
+            key = (position.topic, position.partition)
+            if position.offset >= 0:
+                offsets[key] = position.offset
+                continue
+            # Nothing read yet in this assignment: the group's committed offset, else the low watermark.
+            committed = consumer.committed([TopicPartition(*key)], timeout=5)
+            if committed and committed[0].offset >= 0:
+                offsets[key] = committed[0].offset
+            else:
+                unknown.append(TopicPartition(*key))
+        if unknown:
+            lows = self._admin.list_offsets({tp: OffsetSpec.earliest() for tp in unknown}, request_timeout=5)
+            offsets.update({(tp.topic, tp.partition): f.result(timeout=10).offset for tp, f in lows.items()})
+        for (topic, partition), offset in offsets.items():
+            if offset >= highs[(topic, partition)]:
+                self.store.set_watermark(partition, observed_ms)
 
 
 def run(settings, stop, store=None, **options) -> dict:
@@ -191,6 +249,7 @@ def run(settings, stop, store=None, **options) -> dict:
         totals = run_consumer(CONSUMER, settings, settings.feature_consumer_group, worker.handle, stop, database,
                               on_tick=worker.on_tick, **options)
         totals["rebuilds"] = worker.rebuilds
+        totals["watermark_tick_failures"] = worker.tick_failures
         return totals
     finally:
         database.close()

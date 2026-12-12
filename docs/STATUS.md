@@ -4,20 +4,144 @@ Updated 2026-12-01.
 
 ## Current phase
 
-Phases 1–5 are complete and committed (`ce0c059`). Phase 6 (evaluation and monitoring) is at a checkpoint, prepared for commit. Phases 7–8 have not started.
+Phases 1–5 are complete and committed; Phase 6 is committed at its checkpoint. **Phase 7 (hardening) is in progress and not committed**: the work below is in the working tree for review. Phase 8 has not started.
 
 **Phase 6 at this checkpoint**
 - **Implemented and verified offline** (fake and scripted providers, synthetic data): evaluation framework (held-out set `eval-v1`, workflow/retrieval/answer layers, outcome classes and comparability rules, versioned checks, diagnostics saved before cleanup); fixed evidence-plus-summary baseline and its comparison with ReAct on the same cases; optional tracing with sanitized export; Prometheus monitoring (optional Prometheus/Grafana/Jaeger); live-call accounting protections (separate ledger database, triggers, fail-closed live workers, frozen legacy row, explicit historical carry-over).
 - **Live evidence:** one authorized live comparison (2026-12-01): the baseline completed after two repairs; ReAct was stopped by the token budget before its fourth request. **No comparable live pair; no completed live ReAct investigation** (the two Phase 4 live runs also ended incomplete). Ledger: 66,548 charged, 0 reserved, 18,452 of 85,000 remaining.
-- **Remaining limitations:** intermittent, unexplained Redis/Kafka timing failures in the streaming tests; lexical hashed-vector retrieval (held-out recall@3 0.68, weak on paraphrases); in-memory trace storage only; deterministic proxy checks by one author, no LLM judge or independent review; `checks-v2` was revised after seeing the live result (see below); no long load tests; no analyst accounts or roles.
+- **Remaining limitations (as of Phase 6; see Phase 7 for the streaming failures and analyst accounts):** lexical hashed-vector retrieval (held-out recall@3 0.68, weak on paraphrases); in-memory trace storage only; deterministic proxy checks by one author, no LLM judge or independent review; `checks-v2` was revised after seeing the live result (see below); no long load tests.
 - **Evaluator history.** `checks-v1` produced every recorded result up to and including the live comparison; those results, the frozen manifest `live_comparison_v1.json` and the run's errata are kept unchanged. `checks-v2` was written **after, and informed by, the live result**, so its re-application to that run is a diagnostic re-reading, not a fresh held-out quality measurement. A fair test of `checks-v2` needs runs and scenarios it was not shaped on.
 
 - **Phase 1–2:** transaction API, persistence, idempotency, synthetic-data models and API scoring. Isolation Forest stays in shadow mode. The API runs rules-only by default.
 - **Phase 3:** Kafka publisher, review cases, Redis features. PostgreSQL remains the serving feature source; Redis serving is implemented but disabled.
 - **Phase 4:** one LangGraph ReAct agent with four read-only tools, pgvector retrieval over a synthetic playbook corpus, merchant-scoped case and investigation APIs, and an atomic live-call token budget. Verified offline with fake providers. **Two live runs (2026-11-29); neither was marked complete** (run 1: truncated output; run 2: model-reported insufficient evidence). Run 2 verified the money handling and truncation recovery. The revised completion semantics have been tested **offline only**. See Phase 4 results.
-- **Phase 5:** React + TypeScript analyst dashboard on the real API; dispositions with a transition table, optimistic concurrency, audit records and feedback events written atomically; evidence snapshots for citations. Sign-in is a local-development merchant key held in browser memory. **Analyst accounts and role authorization are not implemented.**
+- **Phase 5:** React + TypeScript analyst dashboard on the real API; dispositions with a transition table, optimistic concurrency, audit records and feedback events written atomically; evidence snapshots for citations. Phase 5 sign-in was a merchant key held in browser memory; Phase 7 replaced it with individual analyst sign-in and roles.
 - **Phase 6 (in progress; one live comparison run 2026-12-01, not comparable):** live-call accounting in a separate, tamper-resistant ledger database; held-out synthetic evaluation set and runner (fake provider: workflow behaviour only); fixed-evidence baseline vs ReAct comparison (machinery verified offline); optional tracing; Prometheus metrics with bounded labels and optional Prometheus/Grafana/Jaeger. No live evaluation has been run. See Phase 6 results.
 - Everything runs as a local Docker Compose development system. Nothing is deployed. All data are synthetic, and no result here is a real-world fraud-accuracy or model-quality claim.
+
+## Phase 7 (hardening) — in progress, 2026-12-01
+
+Scope this session, in the order requested: analyst authentication and authorization; the intermittent streaming failures; incompatible and legacy queued jobs; a bounded reliability check; verification and documentation. Scoring configuration (rules-only API, PostgreSQL features), PostgreSQL features and Isolation Forest shadow mode are unchanged. No paid calls, no budget change, no deployment.
+
+### 1. Analyst authentication and authorization
+
+- **Sign-in:** OpenID Connect authorization code flow with PKCE (S256). The API is the confidential client (`app/oidc.py`). ID tokens are validated with joserfc (Authlib 1.9.10's JOSE library) against the provider's JWKS: signature, issuer, audience, expiry, nonce and `email_verified`. The sign-in state is single use, expires after 10 minutes and is bound to the browser by a short-lived cookie (this prevents login CSRF; found during the work and covered by a test). `return_to` must be a relative path.
+- **Sessions:** stored in PostgreSQL (migration 011). Only the SHA-256 of the token is kept. The cookie is HttpOnly and SameSite=Lax. Unsafe methods need a CSRF token. Sessions expire after 30 minutes idle or 8 hours in total; sign-out revokes the session. The dashboard keeps nothing in browser storage.
+- **Roles and memberships:** each analyst has a per-merchant membership with role `viewer` or `analyst`. Memberships are managed with `python -m app.analysts`, and every change appends a membership event.
+- **Permissions:** the permission matrix is enforced on every endpoint (docs/API.md). This covers evidence, questions, investigations and dispositions, and includes the merchant-membership check on every request.
+- **Merchant API keys:** they remain for ingestion and automation, but can no longer change cases. The browser sign-in with a key is gone: the dashboard has no key form, and a request carrying both a session and a key is rejected.
+- **Attribution:** new audit records name the analyst (dispositions: `actor`, `disposition_by = analyst:<email>`; job requests: `requested_by`). Historical records are untouched: the development database's one earlier disposition still reads `merchant:demo-merchant-a`, and the dashboard labels such records as merchant-key changes with no individual recorded.
+- **Local identity provider:** Dex v2.46.1 (Compose profile `auth`). `scripts/setup_auth.py` generates its configuration, the client secret and three analysts. All three files are git-ignored and mode 600, and the passwords are never printed.
+- **Tests:**
+  - `tests/test_auth.py` (20 tests): sign-in, cookie flags, hash-only storage, invalid tokens (audience, issuer, nonce, expiry, wrong key, unverified email), single-use state, open redirect, login CSRF, not configured, viewer refusals, analyst actions and audit, service key refused for dispositions, CSRF, cross-merchant access, several memberships, session plus key, absolute and idle expiry, logout, immediate effect of a revoked membership.
+  - `tests/test_dashboard_api.py`: updated.
+  - Dashboard: 9 new tests (roles, attribution, sign-in errors, merchant switch, sign-out with CSRF, waiting reasons).
+  - Browser: 5 Playwright journeys through a real per-run Dex sign-in: the full analyst journey; a deep link that survives sign-in; cross-merchant isolation (404, and 403 `NOT_A_MEMBER` for direct calls); a viewer who can read but gets 403 from the API for direct attempts; sign-out after which the old cookie gets 401 `SESSION_EXPIRED`.
+  - The local development setup (`dex/config.local.yaml` + `.env.auth`) was also checked with a headless browser: viewer and analyst sign-in, roles, and sign-out.
+
+### 2. Intermittent Redis/Kafka failures: diagnosis
+
+The earlier CI logs (Phases 3–6) contained three distinct causes:
+
+| Observed failure | Cause | Class | Change |
+|---|---|---|---|
+| 4 setup errors: `ensure_topic` TimeoutError | the broker did not create a topic within 30 s on a heavily loaded host | environment | none (an explicit error is correct) |
+| `test_redis_features_match…` KafkaException; `test_redis_loss…` "one more item" | `get_watermark_offsets` timed out in the feature worker's idle tick; the exception escaped the consumer loop and killed the worker (in tests nothing restarts it; in production the process restarts after 5 s) | **product defect** | housekeeping failures skip the tick, leave the watermark unchanged (requests can only fall back), are logged and counted |
+| `test_redis_source_fallbacks_are_explicit`: `stale_features` instead of `scored` | the 100 ms request-path Redis budget was exceeded on a loaded host, giving `FEATURE_STORE_UNAVAILABLE` (correct product behaviour) | test assumption | that test now sets an explicit 2 s budget because it tests freshness rules; a new test checks that a Redis that accepts connections but never answers costs under 2 s with a rule-only fallback |
+
+- **Reproduction:** with fault injection (an admin client that times out three times), the new test fails on the committed Phase 6 code with exactly the CI error and a dead worker ("worker alive=False, worker error=KafkaException(_TIMED_OUT …)"). It passes with the fix.
+- **Diagnostics in the test helpers:**
+  - `consume` now fails with processed/expected counts when its watchdog fires.
+  - `advance_watermarks` waits for an explicit condition: every partition reports a watermark later than the last publication plus the product's 1 s grace. It previously stopped after 25 empty polls, whether or not the worker had been assigned partitions.
+  - Thread-based tests capture worker exceptions and assert that their threads stopped.
+- **A bug introduced and fixed along the way:** my first version of the readiness condition ignored the 1 s grace, and two tests failed. The fix uses the condition the product itself applies, not a longer wait.
+- **Another hang found during repeated runs:** a test passed but left a feature-worker thread blocked in a synchronous offset commit. Librdkafka reported the commit request as stuck in its GroupCoordinator out-queue, and the pytest process hung at exit. Consumer threads in tests are now daemon threads and are asserted to stop. The product side is in section 4.
+- **Repeated runs of the streaming suite on the isolated CI replica:** 7 runs during the successive fixes, all passed (31–33 tests, 32–47 s each); the last 2 ran the final code. One earlier run passed but exposed the hung commit above. Passing reruns are not proof that every timing issue is gone. The setup timeouts under extreme host load (class 1) can still happen.
+
+### 3. Incompatible and legacy queued jobs
+
+- **Legacy question jobs:** question jobs created before migration 007 carry no versions. Before this change any worker ran them. They are now never claimed automatically (`COMPATIBLE … ELSE FALSE`).
+- **Waiting reasons:** a worker that refuses a waiting job records why on the job (migration 012: `waiting_reason` `VERSION_MISMATCH` / `LEGACY_UNVERSIONED`, both version sets, `waiting_since`). It appends one `<kind>.waiting` audit record per reason and worker version, even across worker restarts. The API and dashboard show the reason, and claiming the job clears it.
+- **No retries:** status, attempts and history are not changed, so there is no retry loop.
+- **Operator recovery:** `python -m investigation.admin waiting|cancel` (docs/OPERATIONS.md). Cancel sets `failed` / `OPERATOR_CANCELLED` and records the operator and note in the result and an audit record. Jobs held by a live worker cannot be cancelled. Rows are kept.
+- **Tests:** waiting reason and a single audit record across two stale processes; a legacy question that is never run; listing and cancelling it; a double cancel; a live lease that blocks cancel; plus dashboard rendering tests. The development database has no unfinished jobs (`investigation.admin waiting` returns `[]`).
+
+### 4. Bounded reliability check
+
+`scripts/reliability_check.sh` with `scripts/reliability_load.py` (docs/OPERATIONS.md). It runs a disposable stack with per-run containers, network and memory limits, synthetic traffic and a fake investigation worker. A resource guard runs before every phase. Nothing of the development stack or other projects is used.
+
+**Environment:**
+- Apple M5 Pro, Docker Desktop VM with 15 CPUs and 7.7 GiB.
+- Other projects were running: their containers used 67–70 % of Docker's memory, and the host 1-minute load was 4–9 during the runs.
+- One uvicorn worker. The API opens one PostgreSQL connection per request (no pool).
+- Rules-only scoring with PostgreSQL features (the development configuration).
+- Load: 8 client threads with a **rate cap of 80 requests/s** and 10 % duplicate retries; 30 s per phase.
+- **Throughput equals the configured cap, so it is not a capacity measurement. Nothing here is a production-scale claim.**
+
+**What the first runs found (all real product problems, each reproduced on the isolated stack):**
+1. **Feature worker crawling after a Kafka pause.** After Kafka was paused for 10 s, the feature worker's consumption fell to about one message per 4 s and never caught up. A py-spy dump showed it almost always inside `get_watermark_offsets(cached=False)`. Those per-partition lookups, six per tick and every second under traffic, queue behind the consumer's fetch long-polls. Running the same worker with a 30 s tick caught up in about 20 s, which confirmed the cause.
+   - Fix: one batched ListOffsets request on a separate admin connection. The lag metric now uses the cached high watermark, with no request.
+2. **Consumers silently dropping out of their group.** Both consumers then sometimes left their group for good ("session timed out … group coordinator (broker -1)", with coordinator requests queued indefinitely) and stopped consuming without an error. Restarting the process fixed it.
+   - Fix: commits are asynchronous, because the synchronous commit is what hung. The consumer-group state is read from librdkafka statistics, and a consumer whose coordinator stays lost for longer than `CONSUMER_COORDINATOR_TIMEOUT_SECONDS` (90) raises, so the existing restart loop recreates it. Unit-tested with a fake consumer. **It did not trigger in the final runs, so it has not been exercised against a real lost coordinator.**
+3. **Feature watermarks stuck after a pause.** The admin client then failed every tick with `FENCED_LEADER_EPOCH` (stale metadata after the pause).
+   - Fix: the admin client is discarded after a failure. In the final runs this happened once per Kafka pause and recovered on the next tick.
+
+**Final run (all phases passed; a second full run also passed every phase, but the host went to idle sleep for 301 s during its Redis phase, so its numbers are not used):**
+
+| Phase | Requests | Status | Latency p50 / p95 / p99 / max (ms) | Duplicates replayed | Peak backlog (unpublished / cases behind) | Drain after load |
+|---|---|---|---|---|---|---|
+| baseline | 2,400 | 2,198×201, 202×200 | 25.4 / 37.1 / 61.7 / 112 | 202 / 202 | 16 / 4 | 0.1 s |
+| Kafka paused 10 s | 2,400 | 2,197×201, 203×200 | 25.5 / 41.9 / 79.2 / 115 | 203 / 203 | 750 / 82 | 0.6 s |
+| publisher, case consumer, feature worker restarted | 2,400 | 2,197×201, 203×200 | 24.7 / 39.0 / 70.3 / 95 | 203 / 203 | 53 / 10 | 0.6 s |
+| PostgreSQL paused 5 s | 2,400 | 2,192×201, 202×200, **6×503** | 21.0 / 37.8 / 51.6 / **5,149** | 202 / 202 | 18 / 4 | 0.6 s |
+| Redis paused 10 s | 2,400 | 2,197×201, 203×200 | 23.3 / 45.5 / 72.3 / 122 | 203 / 203 | 16 / 6 | 0.1 s |
+
+How to read the table:
+- Latency is client-measured for accepted requests (201/200).
+- "Drain" is the time from the end of load until the outbox was empty, every review/block decision had its case, and every feature partition reported a fresh watermark.
+- During the PostgreSQL pause, requests waited up to the 5 s connect timeout and then got 503. Those 6 keys were not stored; a client retry with the same key would succeed.
+- The Redis pause did not affect requests, because the API serves features from PostgreSQL.
+- Client dispatch lateness was not measured; the load uses closed-loop pacing.
+
+**Invariants over the whole run (verify):**
+- 10,981 accepted keys → 10,981 transactions, at most one row per idempotency key, 0 accepted-but-missing.
+- 10,981 decision outbox events, all published, and 10,981 distinct events on the decision topic (no redeliveries in this run).
+- 1,461 cases for 1,461 review/block decisions, no duplicates.
+- 10,981 events processed by the case consumer, 0 dead letters.
+
+**Feedback:** 20 open cases, each with three concurrent requests (two identical and one conflicting).
+- Exactly one change was applied per case (20 × 200, 40 × 409), and every case ended at version 2.
+- 20 distinct feedback events reached `risklens.case-feedback`, with 0 on the decision topic.
+- 20 audit records, all naming the individual analyst.
+
+**Jobs:** 10 cases, each requested twice concurrently while the fake worker restarted. Each pair returned the same job; there was one job per case, all 10 completed after 1 attempt, and the slowest finished in 1.1 s.
+
+### Verification commands and results (2026-12-01)
+
+- **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
+- **Dashboard:** typecheck, lint, **44 tests** and the production build pass.
+- **Browser:** `scripts/dashboard_e2e.sh` with Dex sign-in, **5 passed**.
+- **Dependency scans:** `pip-audit` on `requirements-dev.lock`: no known vulnerabilities. `npm audit --audit-level=high`: 0 vulnerabilities. Both are now a CI job (`dependency-audit`); the backend and dashboard jobs run the new tests without changes. CI makes no paid calls.
+- **Development database:** migrations 011 and 012 applied. The checksums of transactions, cases, jobs, audit records and outbox are identical before and after, and identical to the Phase 6 checkpoint snapshot. The API and investigation worker were rebuilt and recreated (worker `fake`).
+- **Live ledger:** 66,548 charged, 0 reserved, 18,452 of 85,000 remaining, 6 calls (unchanged).
+
+### Remaining Phase 7 gaps (not done; not claimed)
+
+- **Phase 7 specification items not done:**
+  - PostgreSQL connection pooling (one connection per request);
+  - bounded API concurrency, rate limits, request size limits and backpressure;
+  - sustained or long load at higher rates, with published dispatch lateness;
+  - backup/restore verification;
+  - container image scanning;
+  - a model promotion/rollback procedure;
+  - a final runbook, limitations section and demo script.
+- **Analyst sign-in:**
+  - verified only with Dex locally;
+  - no HTTPS deployment, no provider-side single logout, no admin UI for memberships;
+  - expired sessions are never purged (documented manual cleanup).
+- **Coordinator-loss recreation:** unit-tested only, because the real condition did not recur in the final runs.
+- **Throughput change from async commits:** they change the Phase 3 throughput figure (about 150 messages/s with synchronous commits), which has not been re-measured.
+- **Streaming setup timeouts:** they can still occur when the broker is starved of CPU.
 
 **Phase 4 review summary (2026-11-29)**
 - **Tests:** 174 passed, 0 failed, 1 intentionally skipped paid live test, 0 warnings; ruff clean. These ran in a local replica of the CI job, because GitHub CI has not run the updated workflow yet.

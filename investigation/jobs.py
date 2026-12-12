@@ -17,11 +17,17 @@ LEGACY_REQUESTED = ("CASE WHEN kind = 'investigation' THEN jsonb_build_object('a
 VIEW_COLUMNS = ("id, merchant_id, case_id, transaction_id, kind, status, status_reason, question, attempts, versions, "
                 "result, usage, actions, created_at, started_at, finished_at, "
                 f"coalesce(requested_versions, {LEGACY_REQUESTED}) AS requested_versions, "
-                "requested_versions IS NOT NULL AS requested_versions_recorded")
+                "requested_versions IS NOT NULL AS requested_versions_recorded, "
+                "waiting_reason, waiting_detail, waiting_since")
 # A worker may run a job only if the versions it was requested for match the worker's own.
+# Questions created before migration 007 carry no versions at all, so no worker can tell what they
+# were requested for: they are never claimed automatically (Phase 7). Before, any worker ran them.
+# An operator ends them with `python -m investigation.admin cancel` (docs/OPERATIONS.md).
 COMPATIBLE = ("(CASE WHEN requested_versions IS NOT NULL THEN requested_versions = %(versions)s "
               "WHEN kind = 'investigation' THEN split_part(dedup_key, ':', 3) = %(agent)s "
-              "AND split_part(dedup_key, ':', 4) = %(prompt)s ELSE TRUE END)")
+              "AND split_part(dedup_key, ':', 4) = %(prompt)s ELSE FALSE END)")
+WAITING = "(status='queued' OR (status='running' AND lease_expires_at < now()))"
+OPERATOR_CANCELLED = "OPERATOR_CANCELLED"
 
 
 class Conflict(Exception):
@@ -44,7 +50,7 @@ def find_case(connection, merchant_id: str, case_id) -> dict | None:
 
 
 def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: str, question: dict | None,
-               requested_versions: dict | None = None):
+               requested_versions: dict | None = None, actor: dict | None = None):
     """Insert or return the existing job for (merchant, dedup_key). Returns (job, created).
     requested_versions defaults to the ReAct agent's; the evaluation runner passes the baseline's.
     With tracing on, the creating span's W3C context is stored so the worker continues the trace."""
@@ -63,7 +69,8 @@ def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: s
                  Jsonb(question) if question else None, Jsonb(versions), Jsonb(carrier) if carrier else None)).fetchone()
             if row is not None:
                 audit(connection, merchant_id, case["transaction_id"], f"{kind}.requested",
-                      {"job_id": str(row["id"]), "case_id": str(case["id"]), "kind": kind, "question": question})
+                      {"job_id": str(row["id"]), "case_id": str(case["id"]), "kind": kind, "question": question,
+                       "requested_by": actor})
                 tracing.set_attributes(current, {"job.id": str(row["id"]), "job.created": True})
                 return row, True
         existing = connection.execute(
@@ -107,19 +114,73 @@ def claim(connection, worker_id: str, lease_seconds: int, versions: dict) -> dic
     return connection.execute(
         "UPDATE investigation_jobs SET status='running', attempts=attempts+1, lease_owner=%(worker)s, "
         "lease_expires_at = now() + make_interval(secs => %(lease)s), started_at=coalesce(started_at, now()), "
-        "updated_at=now() WHERE id = (SELECT id FROM investigation_jobs WHERE (status='queued' OR "
-        f"(status='running' AND lease_expires_at < now())) AND {COMPATIBLE} "
+        "updated_at=now(), waiting_reason=NULL, waiting_detail=NULL, waiting_since=NULL "
+        f"WHERE id = (SELECT id FROM investigation_jobs WHERE {WAITING} AND {COMPATIBLE} "
         "ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *",
         {"worker": worker_id, "lease": lease_seconds, **_compat_params(versions)}).fetchone()
 
 
 def incompatible_waiting(connection, versions: dict, limit: int = 20) -> list[dict]:
-    """Waiting jobs this worker must not run because they were requested for other versions."""
+    """Waiting jobs this worker must not run: requested for other versions, or legacy unversioned questions."""
     return connection.execute(
-        f"SELECT id, kind, coalesce(requested_versions, {LEGACY_REQUESTED}) AS requested_versions "
-        "FROM investigation_jobs WHERE (status='queued' OR (status='running' AND lease_expires_at < now())) "
-        f"AND NOT {COMPATIBLE} ORDER BY created_at, id LIMIT %(limit)s",
+        f"SELECT id, kind, merchant_id, case_id, transaction_id, waiting_reason, waiting_detail, "
+        f"requested_versions IS NULL AND kind = 'question' AS legacy_unversioned, "
+        f"coalesce(requested_versions, {LEGACY_REQUESTED}) AS requested_versions "
+        f"FROM investigation_jobs WHERE {WAITING} AND NOT {COMPATIBLE} ORDER BY created_at, id LIMIT %(limit)s",
         {**_compat_params(versions), "limit": limit}).fetchall()
+
+
+def record_waiting(connection, row: dict, worker_versions: dict) -> str | None:
+    """Record on the job why this worker will not run it, once per reason and worker version.
+
+    Returns the reason when it was newly recorded (an audit record `<kind>.waiting` is added then),
+    or None if the same refusal was already recorded. Never changes status, attempts or history."""
+    reason = "LEGACY_UNVERSIONED" if row["legacy_unversioned"] else "VERSION_MISMATCH"
+    detail = {"requested_versions": row["requested_versions"], "worker_versions": worker_versions}
+    with connection.transaction():
+        updated = connection.execute(
+            "UPDATE investigation_jobs SET waiting_reason=%s, waiting_detail=%s, "
+            "waiting_since=coalesce(waiting_since, now()), updated_at=now() "
+            f"WHERE id=%s AND {WAITING} AND (waiting_reason IS DISTINCT FROM %s "
+            "OR waiting_detail->'worker_versions' IS DISTINCT FROM %s) RETURNING id",
+            (reason, Jsonb(detail), str(row["id"]), reason, Jsonb(worker_versions))).fetchone()
+        if updated is None:
+            return None
+        audit(connection, row["merchant_id"], row["transaction_id"], f"{row['kind']}.waiting",
+              {"job_id": str(row["id"]), "case_id": str(row["case_id"]), "reason": reason, **detail})
+    return reason
+
+
+def waiting_jobs(connection, limit: int = 100) -> list[dict]:
+    """Every job that has not finished, oldest first, with any recorded waiting reason (operators)."""
+    return connection.execute(
+        f"SELECT id, merchant_id, case_id, kind, status, attempts, created_at, lease_expires_at, waiting_reason, "
+        f"waiting_detail, waiting_since, coalesce(requested_versions, {LEGACY_REQUESTED}) AS requested_versions, "
+        "requested_versions IS NOT NULL AS requested_versions_recorded "
+        "FROM investigation_jobs WHERE status IN ('queued', 'running') ORDER BY created_at, id LIMIT %s",
+        (limit,)).fetchall()
+
+
+def cancel(connection, job_id, operator: str, note: str) -> dict | None:
+    """End a waiting job as failed/OPERATOR_CANCELLED, with an audit record naming the operator.
+
+    Only a queued job, or a running job whose lease has expired (its worker is gone), can be
+    cancelled; a job a live worker holds cannot. The row is kept: nothing is deleted or rewritten
+    except its status. Returns the cancelled job, or None if it was not waiting."""
+    detail = {"detail": "Cancelled by an operator before it ran", "cancelled_by": operator, "note": note}
+    with connection.transaction():
+        row = connection.execute(
+            "UPDATE investigation_jobs SET status='failed', status_reason=%s, result=%s, finished_at=now(), "
+            "updated_at=now(), lease_owner=NULL, lease_expires_at=NULL "
+            f"WHERE id=%s AND {WAITING} RETURNING id, merchant_id, case_id, transaction_id, kind, waiting_reason",
+            (OPERATOR_CANCELLED, Jsonb(detail), str(job_id))).fetchone()
+        if row is None:
+            return None
+        audit(connection, row["merchant_id"], row["transaction_id"], f"{row['kind']}.finished",
+              {"job_id": str(row["id"]), "case_id": str(row["case_id"]), "status": "failed",
+               "reason": OPERATOR_CANCELLED, "cancelled_by": {"type": "operator", "name": operator}, "note": note,
+               "waiting_reason": row["waiting_reason"]})
+    return row
 
 
 def heartbeat(connection, job_id, worker_id: str, lease_seconds: int) -> bool:

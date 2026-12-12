@@ -24,7 +24,7 @@ export function Empty({ children }: { children: ReactNode }) {
 export function SyntheticNotice() {
   return (
     <div className="notice" role="note">
-      Synthetic data · payment actions are simulated · signed in with a merchant API key (no individual analyst identity)
+      Synthetic data · payment actions are simulated · your actions are recorded under your own analyst identity
     </div>
   );
 }

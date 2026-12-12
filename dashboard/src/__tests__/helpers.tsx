@@ -2,13 +2,21 @@ import { render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import type { RiskLensApi } from "../api/client";
-import type { CaseView, Job } from "../api/types";
+import type { AnalystIdentity, CaseView, Job, Role } from "../api/types";
 import { AuthProvider } from "../auth";
 
-export function renderWithApi(ui: ReactNode, api: Partial<RiskLensApi>, path = "/") {
-  const session = { api: api as RiskLensApi, identity: { merchant_id: "m-test", identity: "merchant API key",
-    individual_identity: null, note: "" } };
-  return render(<AuthProvider initial={session}><MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter></AuthProvider>);
+export function makeIdentity(role: Role = "analyst"): AnalystIdentity {
+  return {
+    identity: "analyst", email: "ana@example.test", name: "Ana", subject: "sub-1", issuer: "https://idp.example.test",
+    memberships: [{ merchant_id: "m-test", role }],
+    permissions: { viewer: ["data:read"], analyst: ["data:read", "jobs:start", "cases:dispose"] },
+    csrf_token: "csrf", expires_at: "2026-11-30T08:00:00Z", idle_expires_at: "2026-11-30T00:30:00Z",
+  };
+}
+
+export function renderWithApi(ui: ReactNode, api: Partial<RiskLensApi>, path = "/", role: Role = "analyst") {
+  const initial = { api: api as RiskLensApi, identity: makeIdentity(role) };
+  return render(<AuthProvider initial={initial}><MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter></AuthProvider>);
 }
 
 export function makeCase(overrides: Partial<CaseView> = {}): CaseView {

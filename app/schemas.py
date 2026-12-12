@@ -151,3 +151,9 @@ class InvestigationView(BaseModel):
     # created before migration 007 they are derived from the idempotency key (recorded = false).
     requested_versions: dict | None = None
     requested_versions_recorded: bool = False
+    # Why no worker runs this waiting job (Phase 7): VERSION_MISMATCH (requested for other versions
+    # than the running worker's; detail has both) or LEGACY_UNVERSIONED (a question created before
+    # versions were recorded; never run automatically). Recorded by the refusing worker; cleared on claim.
+    waiting_reason: Literal["VERSION_MISMATCH", "LEGACY_UNVERSIONED"] | None = None
+    waiting_detail: dict | None = None
+    waiting_since: datetime | None = None

@@ -12,12 +12,18 @@ anyio==4.16.0
     #   langsmith
     #   openai
     #   starlette
+authlib==1.9.10
+    # via -r requirements.in
+bcrypt==5.0.0
+    # via -r requirements-dev.in
 certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
     #   langchain-core
     #   requests
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+    # via cryptography
 charset-normalizer==3.5.3
     # via requests
 click==8.5.1
@@ -28,6 +34,10 @@ colorama==0.4.6 ; sys_platform == 'win32'
     # via pytest
 confluent-kafka==2.16.2
     # via -r requirements.in
+cryptography==50.0.2
+    # via
+    #   authlib
+    #   joserfc
 distro==1.9.0
     # via langsmith
 fastapi==0.165.0
@@ -66,6 +76,8 @@ jiter==0.19.0
     # via openai
 joblib==1.6.0
     # via scikit-learn
+joserfc==1.8.0
+    # via authlib
 jsonpatch==1.48
     # via langchain-core
 jsonpointer==3.12
@@ -162,6 +174,8 @@ psycopg-binary==3.3.9 ; implementation_name != 'pypy'
     # via psycopg
 psycopg-pool==3.3.3
     # via langgraph-checkpoint-postgres
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+    # via cffi
 pydantic==2.14.4
     # via
     #   fastapi

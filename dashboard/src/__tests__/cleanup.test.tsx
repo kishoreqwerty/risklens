@@ -92,7 +92,7 @@ describe("audit history", () => {
       actor: { type: "merchant_api_key", merchant_id: "demo-merchant-a", individual_identity: null } },
   });
 
-  it("shows the saved note, the transition and merchant-key attribution", () => {
+  it("shows the saved note, the transition and historical merchant-key attribution", () => {
     renderWithApi(<ol><AuditEntry record={change("UI test on synthetic data.")} /></ol>, {});
     const item = screen.getByRole("listitem");
     expect(item).toHaveTextContent("False positive");

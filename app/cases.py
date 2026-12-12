@@ -34,7 +34,6 @@ SORTS = {
     "amount_desc": "(t.request->>'amount_minor')::bigint DESC, c.id DESC",
     "amount_asc": "(t.request->>'amount_minor')::bigint ASC, c.id ASC",
 }
-ACTOR_NOTE = "merchant API key; no individual analyst identity is available"
 
 
 class TransitionError(Exception):
@@ -187,7 +186,10 @@ def overview(connection, merchant_id, start=None, end=None) -> dict:
     }
 
 
-def apply_disposition(connection, merchant_id, case_id, action: str, expected_version: int, note: str | None):
+def apply_disposition(connection, merchant_id, case_id, action: str, expected_version: int, note: str | None, *,
+                      actor: dict, actor_label: str):
+    """actor: who did it (app.auth.Principal.actor()); actor_label: stored as disposition_by, e.g.
+    "analyst:ana@example.com". Records made before Phase 7 keep their merchant-key attribution."""
     rule = ACTIONS[action]
     with connection.transaction():
         current = connection.execute("SELECT * FROM review_cases WHERE id=%s AND merchant_id=%s FOR UPDATE",
@@ -207,7 +209,7 @@ def apply_disposition(connection, merchant_id, case_id, action: str, expected_ve
             "disposition_at = CASE WHEN %s THEN now() ELSE disposition_at END, "
             "closed_at = CASE WHEN %s = 'closed' THEN now() ELSE closed_at END, version = version + 1 "
             "WHERE id=%s AND merchant_id=%s AND version=%s RETURNING *",
-            (status, label, labelled, f"merchant:{merchant_id}", labelled, status, str(case_id), merchant_id,
+            (status, label, labelled, actor_label, labelled, status, str(case_id), merchant_id,
              expected_version)).fetchone()
         change = {
             "case_id": str(case_id), "transaction_id": str(current["transaction_id"]), "action": action,
@@ -216,8 +218,7 @@ def apply_disposition(connection, merchant_id, case_id, action: str, expected_ve
                                        "version": current["version"]},
             "current": {"case_status": updated["case_status"], "analyst_disposition": updated["analyst_disposition"],
                         "version": updated["version"]},
-            "actor": {"type": "merchant_api_key", "merchant_id": merchant_id, "individual_identity": None,
-                      "note": ACTOR_NOTE},
+            "actor": actor,
         }
         connection.execute(
             "INSERT INTO audit_records (merchant_id, transaction_id, event_type, payload) VALUES (%s,%s,%s,%s)",

@@ -1,5 +1,5 @@
 import { config } from "../config";
-import type { CaseEvidence, CaseView, DispositionAction, HistoryRecord, Job, Overview, TransactionSummary, Whoami } from "./types";
+import type { AnalystIdentity, CaseEvidence, CaseView, DispositionAction, HistoryRecord, Job, Overview, TransactionSummary } from "./types";
 
 /** An HTTP error with the backend's structured detail when present. */
 export class ApiError extends Error {
@@ -25,51 +25,95 @@ export interface CaseQuery {
   offset?: number;
 }
 
+export interface ClientOptions {
+  /** merchant the analyst acts for (X-RiskLens-Merchant) */
+  merchantId?: string | null;
+  /** the session's CSRF token, sent on state-changing requests */
+  csrfToken?: string | null;
+  baseUrl?: string;
+  /** called on 401 (signed out or session expired) before the error is thrown */
+  onUnauthorized?: (code: string | null) => void;
+}
+
+async function parse(response: Response): Promise<unknown> {
+  const text = await response.text();
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return text;
+  }
+}
+
+function toError(status: number, body: unknown): ApiError {
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  const code = typeof detail === "object" && detail !== null ? ((detail as { code?: string }).code ?? null) : null;
+  const message = typeof detail === "string" ? detail
+    : typeof detail === "object" && detail !== null && "message" in detail ? String((detail as { message: unknown }).message)
+    : `Request failed (${status})`;
+  return new ApiError(status, message, code, detail);
+}
+
+/** The signed-in analyst, or null when not signed in or the session expired (401). */
+export async function fetchIdentity(baseUrl: string = config.apiBaseUrl): Promise<AnalystIdentity | null> {
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl.replace(/\/$/, "")}/v1/whoami`, { credentials: "same-origin" });
+  } catch {
+    throw new ApiError(0, "The API could not be reached. Check that the backend is running.", "NETWORK", null);
+  }
+  if (response.status === 401) return null;
+  const body = await parse(response);
+  if (!response.ok) throw toError(response.status, body);
+  return body as AnalystIdentity;
+}
+
+/** Revoke the session server-side and clear the cookie. */
+export async function signOutSession(csrfToken: string, baseUrl: string = config.apiBaseUrl): Promise<void> {
+  await fetch(`${baseUrl.replace(/\/$/, "")}/auth/logout`, {
+    method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrfToken },
+  });
+}
+
+/** Where the browser goes to sign in; the API redirects to the identity provider. */
+export function signInUrl(returnTo: string, baseUrl: string = config.apiBaseUrl): string {
+  return `${baseUrl.replace(/\/$/, "")}/auth/login?return_to=${encodeURIComponent(returnTo)}`;
+}
+
 /**
- * API client. The merchant API key is passed in from memory (React state) for each client;
- * it is never written to localStorage, sessionStorage, cookies or the bundle.
+ * API client for a signed-in analyst. Authentication is the HttpOnly session cookie set by the API
+ * after OpenID Connect sign-in; the browser never sees a credential. No key or token is stored in
+ * localStorage or sessionStorage.
  */
 export class RiskLensApi {
-  private readonly apiKey: string;
+  private readonly options: ClientOptions;
   private readonly baseUrl: string;
 
-  constructor(apiKey: string, baseUrl: string = config.apiBaseUrl) {
-    this.apiKey = apiKey;
-    this.baseUrl = baseUrl.replace(/\/$/, "");
+  constructor(options: ClientOptions = {}) {
+    this.options = options;
+    this.baseUrl = (options.baseUrl ?? config.apiBaseUrl).replace(/\/$/, "");
   }
 
   private async request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<{ body: T; headers: Headers }> {
+    const method = (init.method ?? "GET").toUpperCase();
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (this.options.merchantId) headers["X-RiskLens-Merchant"] = this.options.merchantId;
+    if (method !== "GET" && this.options.csrfToken) headers["X-CSRF-Token"] = this.options.csrfToken;
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        signal,
-        headers: { "X-API-Key": this.apiKey, "Content-Type": "application/json", ...(init.headers ?? {}) },
+        ...init, signal, credentials: "same-origin", headers: { ...headers, ...(init.headers as Record<string, string> ?? {}) },
       });
     } catch (error) {
       if ((error as Error).name === "AbortError") throw error;
       throw new ApiError(0, "The API could not be reached. Check that the backend is running.", "NETWORK", null);
     }
-    const text = await response.text();
-    let body: unknown;
-    try {
-      body = text ? JSON.parse(text) : null;
-    } catch {
-      body = text;
-    }
+    const body = await parse(response);
     if (!response.ok) {
-      const detail = (body as { detail?: unknown } | null)?.detail;
-      const code = typeof detail === "object" && detail !== null ? ((detail as { code?: string }).code ?? null) : null;
-      const message = typeof detail === "string" ? detail
-        : typeof detail === "object" && detail !== null && "message" in detail ? String((detail as { message: unknown }).message)
-        : `Request failed (${response.status})`;
-      throw new ApiError(response.status, message, code, detail);
+      const error = toError(response.status, body);
+      if (response.status === 401) this.options.onUnauthorized?.(error.code);
+      throw error;
     }
     return { body: body as T, headers: response.headers };
-  }
-
-  async whoami(): Promise<Whoami> {
-    return (await this.request<Whoami>("/v1/whoami")).body;
   }
 
   async health(kind: "live" | "ready"): Promise<{ status: string }> {

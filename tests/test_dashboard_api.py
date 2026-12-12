@@ -17,6 +17,8 @@ from app.main import create_app
 from app.settings import Settings
 from streaming.cases import reconcile
 
+ISSUER = "https://idp.risklens.test"
+
 pytestmark = pytest.mark.integration
 
 
@@ -47,12 +49,35 @@ def dash():
                          (decided.json()["transaction_id"],)).fetchone()
         return str(row["id"]) if row else None
 
+    analysts = []
+
+    def analyst(tenant=0, role="analyst"):
+        """Headers of a signed-in analyst (test session and membership created through app.auth)."""
+        from app import auth
+
+        email = f"{role}-{tenant}-{suffix}@risklens.test"
+        auth.grant(db, issuer=ISSUER, email=email, merchant_id=merchants[tenant], role=role, actor="test")
+        token, session = auth.create_session(db, settings, issuer=ISSUER, subject=f"sub-{email}", email=email,
+                                             name=None)
+        analysts.append(email)
+        return {"Cookie": f"{settings.session_cookie_name}={token}", "X-CSRF-Token": session["csrf_token"],
+                "X-RiskLens-Merchant": merchants[tenant], "email": email}
+
+    acting = {}
+
     def dispose(case_id, action, version, tenant=0):
-        return client.post(f"/v1/cases/{case_id}/disposition", headers=headers(tenant),
+        if tenant not in acting:
+            acting[tenant] = analyst(tenant)
+        sent = {k: v for k, v in acting[tenant].items() if k != "email"}
+        return client.post(f"/v1/cases/{case_id}/disposition", headers=sent,
                            json={"action": action, "expected_version": version})
 
     yield SimpleNamespace(client=client, db=db, merchants=merchants, headers=headers, case=case, dispose=dispose,
-                          url=url)
+                          url=url, analyst=analyst, acting=acting)
+    for email in analysts:
+        db.execute("DELETE FROM analyst_sessions WHERE email=%s", (email,))
+        db.execute("DELETE FROM analyst_memberships WHERE email=%s", (email,))
+        db.execute("DELETE FROM analyst_membership_events WHERE email=%s", (email,))
     client.__exit__(None, None, None)
     jobs = [str(r["id"]) for r in db.execute("SELECT id FROM investigation_jobs WHERE merchant_id = ANY(%s)",
                                              (merchants,)).fetchall()]
@@ -122,7 +147,7 @@ def test_disposition_semantics_audit_and_feedback_event(dash):
     assert labelled.status_code == 200
     body = labelled.json()
     assert (body["analyst_disposition"], body["case_status"], body["version"]) == ("confirmed_fraud", "in_review", 2)
-    assert body["disposition_by"] == f"merchant:{dash.merchants[0]}"
+    assert body["disposition_by"] == f"analyst:{dash.acting[0]['email']}"  # the individual, not the merchant
     relabelled = dash.dispose(case_id, "false_positive", 2).json()
     assert (relabelled["analyst_disposition"], relabelled["case_status"]) == ("legitimate", "in_review")
     closed = dash.dispose(case_id, "close", 3).json()
@@ -134,7 +159,9 @@ def test_disposition_semantics_audit_and_feedback_event(dash):
     history = dash.client.get(f"/v1/cases/{case_id}/history", headers=dash.headers()).json()
     changes = [h for h in history if h["event_type"] == "case.disposition_changed"]
     assert [c["payload"]["action"] for c in changes] == ["confirm_fraud", "false_positive", "close"]
-    assert changes[0]["payload"]["actor"]["individual_identity"] is None
+    actor = changes[0]["payload"]["actor"]
+    assert (actor["type"], actor["email"], actor["role"], actor["issuer"]) == (
+        "analyst", dash.acting[0]["email"], "analyst", ISSUER)
     events = dash.db.execute("SELECT schema_version, payload FROM outbox_events WHERE merchant_id=%s AND "
                              "event_type='case.disposition_changed' ORDER BY created_at", (dash.merchants[0],)).fetchall()
     assert [e["payload"]["current"]["version"] for e in events] == [2, 3, 4]
@@ -226,9 +253,10 @@ def test_investigation_evidence_snapshot_is_inspectable(dash):
         == 404
 
 
-def test_whoami_identifies_the_merchant_only(dash):
+def test_whoami_identifies_a_service_key_as_a_merchant_only(dash):
     body = dash.client.get("/v1/whoami", headers=dash.headers()).json()
-    assert body["merchant_id"] == dash.merchants[0] and body["individual_identity"] is None and body["roles"] is None
+    assert body["merchant_id"] == dash.merchants[0] and body["individual_identity"] is None
+    assert body["identity"] == "merchant API key"
     assert dash.client.get("/v1/whoami").status_code == 401
 
 

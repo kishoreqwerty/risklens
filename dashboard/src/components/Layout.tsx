@@ -3,7 +3,8 @@ import { useAuth } from "../auth";
 import { SyntheticNotice } from "./States";
 
 export function Layout() {
-  const { session, signOut } = useAuth();
+  const { session, signOut, selectMerchant } = useAuth();
+  const memberships = session?.identity.memberships ?? [];
   return (
     <div className="app">
       <header className="topbar">
@@ -15,13 +16,22 @@ export function Layout() {
           <NavLink to="/health">API status</NavLink>
         </nav>
         <div className="who">
-          <span title={session?.identity.note}>Merchant: <strong>{session?.identity.merchant_id}</strong></span>
-          <button type="button" className="link" onClick={signOut}>Sign out</button>
+          <span title={session?.identity.issuer}>{session?.identity.email}</span>
+          {memberships.length > 1 ? (
+            <label className="inline">Merchant
+              <select value={session?.merchantId} onChange={(e) => selectMerchant(e.target.value)}>
+                {memberships.map((m) => <option key={m.merchant_id} value={m.merchant_id}>{m.merchant_id}</option>)}
+              </select>
+            </label>
+          ) : <span>Merchant: <strong>{session?.merchantId}</strong></span>}
+          <span className="badge" aria-label="Role">{session?.role}</span>
+          <button type="button" className="link" onClick={() => { void signOut(); }}>Sign out</button>
         </div>
       </header>
       <SyntheticNotice />
       <main className="content">
-        <Outlet />
+        {/* keyed by merchant so switching merchants reloads every page's data */}
+        <Outlet key={session?.merchantId} />
       </main>
     </div>
   );

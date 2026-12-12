@@ -1,8 +1,11 @@
 """Shared Kafka consumer loop with commit-after-success semantics.
 
 For each message: handle it (the handler's database and/or Redis work must be complete
-and durable when it returns), then commit that message's offset synchronously. A crash
-after the handler and before the commit causes redelivery; handlers are idempotent.
+and durable when it returns), then commit that message's offset. Commits are asynchronous
+(Phase 7: a synchronous commit hung indefinitely once the group coordinator was lost); a
+crash or a failed commit after the handler causes redelivery, and handlers are idempotent.
+A consumer whose group coordinator stays unreachable raises ConsumerStalled so the caller
+recreates it (see GroupHealth).
 
 EventError (permanent: malformed, unsupported, tenant mismatch) is dead-lettered in
 PostgreSQL and its offset committed, so it cannot block the partition. Transient errors
@@ -10,6 +13,7 @@ PostgreSQL and its offset committed, so it cannot block the partition. Transient
 """
 
 import contextlib
+import json
 import logging
 import threading
 import time
@@ -53,6 +57,35 @@ class Database:
         self.reset()
 
 LAG_INTERVAL_SECONDS = 5.0  # watermark queries are network calls; do not run them per message
+STATS_INTERVAL_MS = 5000
+
+
+class ConsumerStalled(Exception):
+    """The group coordinator stayed unreachable; the caller recreates the consumer."""
+
+
+class GroupHealth:
+    """Consumer-group state from librdkafka statistics (served during poll).
+
+    Phase 7 reliability check: after Kafka was paused for 10 s, both consumers' group sessions timed
+    out "without a successful response from the group coordinator (broker -1)" and their coordinator
+    requests then stayed queued indefinitely. The processes never raised, so nothing restarted them,
+    and they stopped consuming. A new consumer instance recovers, so a consumer whose group state is
+    not "up" for longer than the limit is abandoned and recreated."""
+
+    def __init__(self, limit_seconds: float):
+        self.limit_ms = limit_seconds * 1000
+        self.state, self.state_age_ms = None, 0
+
+    def on_stats(self, raw: str):
+        try:
+            group = json.loads(raw).get("cgrp") or {}
+        except ValueError:
+            return
+        self.state, self.state_age_ms = group.get("state"), group.get("stateage", 0)
+
+    def lost(self) -> bool:
+        return self.state is not None and self.state != "up" and self.state_age_ms > self.limit_ms
 
 def dead_letter(database: Database, name: str, message, error: Exception):
     connection = database.get()
@@ -74,15 +107,31 @@ def run_consumer(name: str, settings, group_id: str, handler, stop: threading.Ev
     caught-up watermarks for idle partitions) also happens under sustained traffic.
     `before_commit(message)` is a test hook that runs after the handler succeeded and
     before the offset commit."""
-    consumer = Consumer(consumer_config(settings, group_id))
+    label = obs.bounded(name, obs.CONSUMERS)
+    health = GroupHealth(getattr(settings, "consumer_coordinator_timeout_seconds", 90))
+
+    def committed(error, partitions):
+        # Asynchronous commits: a commit that never completes cannot block consumption (a synchronous
+        # commit hung indefinitely when the coordinator was lost). A failed or lost commit only means
+        # redelivery, which every handler deduplicates by event ID.
+        if error is not None:
+            obs.COMMIT_FAILURES.labels(label).inc()
+            log.warning("Offset commit failed (%s); the messages will be redelivered and deduplicated", error)
+
+    config = {**consumer_config(settings, group_id), "statistics.interval.ms": STATS_INTERVAL_MS,
+              "stats_cb": health.on_stats, "on_commit": committed}
+    consumer = Consumer(config)
     consumer.subscribe([settings.kafka_topic])
     totals = {"processed": 0, "dead_lettered": 0, "retries": 0}
     idle = 0
     last_tick = time.monotonic()
-    label = obs.bounded(name, obs.CONSUMERS)
     last_lag = 0.0
     try:
         while not stop.is_set():
+            if health.lost():
+                obs.CONSUMER_RECREATED.labels(label).inc()
+                raise ConsumerStalled(f"group coordinator not reachable for {health.state_age_ms / 1000:.0f} s "
+                                      f"(state {health.state}); recreating the consumer")
             if time.monotonic() - last_lag >= LAG_INTERVAL_SECONDS:
                 last_lag = time.monotonic()
                 try:
@@ -130,7 +179,7 @@ def run_consumer(name: str, settings, group_id: str, handler, stop: threading.Ev
                     backoff = min(backoff * 2, 30)
             if before_commit is not None:
                 before_commit(message)
-            consumer.commit(message=message, asynchronous=False)
+            consumer.commit(message=message, asynchronous=True)
             totals["processed"] += 1
             obs.CONSUMER_MESSAGES.labels(label, "processed").inc()
             if max_messages is not None and totals["processed"] >= max_messages:

@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,7 +42,25 @@ class Settings(BaseSettings):
     feature_watermark_grace_seconds: float = Field(default=1.0, ge=0, le=60)
     kafka_topic_partitions: int = Field(default=6, ge=1, le=256)
 
+    # Analyst sign-in (Phase 7): OpenID Connect authorization code flow with PKCE; the API is the
+    # confidential client and keeps server-side sessions. Unset issuer = analyst sign-in disabled
+    # (merchant API keys still work for service ingestion).
+    oidc_issuer: str | None = None  # as browsers and ID tokens see it, e.g. https://login.example.com
+    # Optional base URL the API uses for back-channel calls (discovery, token, keys) when the issuer
+    # host is not reachable from the API container (local Compose: http://dex:5556/dex).
+    oidc_internal_url: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: SecretStr | None = None
+    oidc_redirect_uri: str | None = None  # e.g. http://127.0.0.1:5173/api/auth/callback
+    oidc_scopes: str = "openid email profile"
+    session_idle_minutes: int = Field(default=30, ge=1, le=24 * 60)
+    session_absolute_hours: int = Field(default=8, ge=1, le=7 * 24)
+    session_cookie_name: str = Field(default="risklens_session", pattern=r"^[A-Za-z0-9_-]+$")
+    # Must be true whenever the dashboard is served over HTTPS (any deployment).
+    session_cookie_secure: bool = False
+
     @field_validator("model_bundle_path", "model_fraud_review_threshold", "model_anomaly_review_threshold",
+                     "oidc_issuer", "oidc_internal_url", "oidc_client_id", "oidc_client_secret", "oidc_redirect_uri",
                      mode="before")
     @classmethod
     def blank_is_unset(cls, value):
