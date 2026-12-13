@@ -59,8 +59,8 @@ def pooled_connections(monkeypatch):
     return SimpleNamespace(route=route, Proxy=PooledConnectionProxy)
 
 
-def make_bundle(directory, version, seed=0):
-    """Tiny deterministic bundle for tests. Label: amount_minor >= 50000 (not a fraud model)."""
+def make_bundle(directory, version, seed=0, label_minor=50000):
+    """Tiny deterministic bundle for tests. Label: amount_minor >= label_minor (not a fraud model)."""
     import xgboost
     from sklearn.ensemble import IsolationForest
 
@@ -78,7 +78,7 @@ def make_bundle(directory, version, seed=0):
             "occurred_at": [start + timedelta(minutes=int(m)) for m in rng.integers(0, 40000, 600)],
         }
     )
-    labels = (frame["amount_minor"] >= 50000).astype(int).to_numpy()
+    labels = (frame["amount_minor"] >= label_minor).astype(int).to_numpy()
     features = build_features(frame)
     preprocessor = Preprocessor.fit(features, frame["merchant_category"])
     matrix = preprocessor.transform(features, frame["merchant_category"])

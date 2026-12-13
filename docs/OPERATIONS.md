@@ -108,6 +108,39 @@ The scoring model is a versioned bundle under `artifacts/models/<model_version>/
 - **Persisting the choice:** `MODEL_BUNDLE_PATH=<dir> docker compose up` applies to that command only. Set the same value in `.env` so a later `docker compose up` (for example after a code rebuild) keeps the promoted bundle. The script never edits `.env`; it warns while `.env` differs.
 - **Drill:** `./scripts/model_promotion_drill.sh` (about 75 s) runs the whole procedure against a disposable Compose project (`risklens-promo-<id>`: its own db, API, network, volume and free port) with two throwaway bundles and two invalid candidates. It removes everything afterwards (`KEEP=1` keeps it). It never touches the development stack, `artifacts/models` or the live ledger.
 
+### Evaluating a candidate in shadow (Phase 7)
+
+Before promoting, run the candidate beside the serving model on live traffic. Shadow mode is off unless `MODEL_CANDIDATE_BUNDLE_PATH` is set.
+
+```sh
+./scripts/model_promote.sh shadow artifacts/models/<candidate_version>   # validate, recreate API, serving unchanged
+./scripts/model_promote.sh status                                       # "candidate": status, version, counts, last_error
+./scripts/model_promote.sh shadow-report --since 2026-12-13T00:00:00Z   # paired scores, disagreements, failures
+./scripts/model_promote.sh shadow-off                                   # stop shadow scoring
+```
+
+- **What it does:** for every transaction the serving model scores, the candidate scores **the same decision-time snapshot**: the same `features` dict and `feature_as_of`. The result goes to `transactions.candidate_assessment` (migration 015):
+  - `status`: `scored`, `error`, `invalid_features`, `not_scored` or `unavailable`;
+  - `model_version`, `fraud_probability`, `anomaly_score` and the candidate's own `fraud_review_threshold`;
+  - `features_sha256` and `latency_ms`;
+  - `would_decide` (the same rules plus the candidate's threshold) and `agrees` (whether that matches the served decision).
+- **What it never does:** affect the decision. The decision, the response, the audit record and the outbox event come from the rules and the serving model only, as before. Idempotent replays return the stored decision, whatever candidate is configured later. Transactions decided without a candidate have `NULL` here.
+- **When no candidate score is possible:** the candidate needs a serving model's feature snapshot. If the serving model falls back (rules-only, unsupported currency or category, stale or invalid features), the record is `not_scored` with the serving fallback reason.
+- **Failures are isolated and visible:**
+  - **Invalid candidate:** a candidate that fails to load leaves serving unchanged, even with `MODEL_REQUIRED=true`, which applies to serving only. `/health/model` then shows `candidate.status: unavailable`, `reason: CANDIDATE_LOAD_FAILED` and the error.
+  - **Failure at scoring time:** recorded as `status: error`, `reason: CANDIDATE_SCORING_ERROR`, and counted in `candidate.counts`. `candidate.last_error` keeps the message, the API logs a warning, and the metric is `risklens_candidate_scores_total{status}`.
+- **Gate:** `shadow` validates the candidate first, with the same checks as promotion, and refuses an invalid one without touching the API.
+- **Persistence:** a later `promote` or `rollback` recreates the API **without** a candidate, unless `MODEL_CANDIDATE_BUNDLE_PATH` is set in `.env` or the shell.
+- **Inspect with SQL:**
+
+  ```sql
+  SELECT decision->'model_assessment'->>'fraud_probability' AS serving, candidate_assessment->>'fraud_probability' AS candidate,
+         decision->>'decision' AS decided, candidate_assessment->>'would_decide' AS candidate_would, candidate_assessment->>'agrees'
+  FROM transactions WHERE candidate_assessment IS NOT NULL ORDER BY created_at DESC LIMIT 20;
+  ```
+
+- **Overhead (drill):** candidate scoring took 0.65–0.87 ms (median) per transaction. Enabling or disabling the candidate recreates the API, about 2.6 s of unavailability.
+
 ## Many stale_features or invalid_features decisions
 
 `FEATURE_SNAPSHOT_BEHIND_EVENT` means clients send occurred_at more than MODEL_FEATURE_MAX_LAG_SECONDS ahead of the database clock. Check client clocks. `HISTORY_LIMIT_EXCEEDED` means an account has more than MODEL_HISTORY_MAX_ROWS transactions in 30 days. `CURRENCY_NOT_IN_FEATURE_CONTRACT` means the model only covers USD. All of these fall back to the rule decision.

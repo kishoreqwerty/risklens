@@ -334,6 +334,8 @@ Liveness checks the API process. Readiness checks the database schema is reachab
 
 Without a bundle it reports `{"status": "unavailable", "reason": "MODEL_NOT_CONFIGURED", "model_version": null, …}`; after a failed load, `"reason": "MODEL_LOAD_FAILED"`. Used by `scripts/model_promote.sh` to verify a promotion or rollback (docs/OPERATIONS.md).
 
+`candidate` is `null` unless a shadow candidate is configured (`MODEL_CANDIDATE_BUNDLE_PATH`). Then it is `{"status": "loaded", "model_version", "identity_sha256", "fraud_review_threshold", "bundle_directory", "counts": {"scored", "error", "invalid_features", "not_scored", "unavailable"}, "last_error"}`, or `{"status": "unavailable", "reason": "CANDIDATE_LOAD_FAILED", "error", …}`. Counts are per API process. The candidate never appears in transaction responses: decisions, replays and `GET /v1/transactions/{id}` are unchanged. Its per-transaction record is stored separately (docs/OPERATIONS.md, "Evaluating a candidate in shadow").
+
 ## Pending event contract
 
 Events written since API 0.2.0 have `schema_version` 2. Events already stored with `schema_version` 1 are kept as written.

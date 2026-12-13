@@ -41,6 +41,9 @@ HTTP_DURATION = Histogram("risklens_http_request_duration_seconds", "API request
                           ["method", "route"], buckets=LATENCY_BUCKETS)
 # Requests refused by the HTTP limits (Phase 7): reason is body_too_large (413) or rate_limited (429).
 HTTP_LIMITED = Counter("risklens_http_limited_total", "API requests refused by a size or rate limit", ["reason"])
+# Candidate (shadow) model results per transaction (Phase 7): scored, error, invalid_features, not_scored,
+# unavailable. Never affects decisions.
+CANDIDATE_SCORES = Counter("risklens_candidate_scores_total", "Candidate model shadow scoring results", ["status"])
 # New investigation/question jobs refused because a queue was full (Phase 7); scope is merchant or total.
 JOBS_QUEUE_FULL = Counter("risklens_investigation_jobs_queue_full_total",
                           "New investigation or question jobs refused because the queue was full", ["kind", "scope"])

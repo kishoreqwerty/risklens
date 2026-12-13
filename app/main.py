@@ -90,6 +90,7 @@ def create_app(settings: Settings | None = None):
             pool.close()
 
     app = FastAPI(title="RiskLens", version="0.3.0", lifespan=lifespan)
+    app.state.models = models  # scoring service (serving model and optional candidate); tests and introspection
     # Added before the metrics middleware below, so it runs inside it: 413s are counted in HTTP metrics.
     app.add_middleware(BodySizeLimit, max_bytes=settings.max_request_body_bytes)
 
@@ -232,6 +233,22 @@ def create_app(settings: Settings | None = None):
             connection.execute("SELECT id FROM transactions LIMIT 0")
         return {"status": "ready"}
 
+    def candidate_record(record, rule_action, rule_reasons, served_action):
+        """Add what the candidate would have decided (same rules, its own threshold) to its shadow record."""
+        if record is None:
+            return None
+        try:
+            record = dict(record)
+            record["serving_decision"] = served_action
+            if record.get("status") == "scored" and models.candidate is not None and models.candidate.policy:
+                would, would_reasons = apply_policy(rule_action, rule_reasons, record["fraud_probability"],
+                                                    record["anomaly_score"], models.candidate.policy)
+                record.update(would_decide=would, would_reason_codes=would_reasons, agrees=would == served_action)
+            return record
+        except Exception as error:  # noqa: BLE001 - never let shadow bookkeeping affect the decision
+            log.warning("Candidate record failed: %s", type(error).__name__)
+            return {"status": "error", "reason": "CANDIDATE_RECORD_ERROR", "serving_decision": served_action}
+
     def replay(connection, merchant_id, idempotency_key, fingerprint, response):
         existing = connection.execute(
             "SELECT request_hash, decision FROM transactions WHERE merchant_id=%s AND idempotency_key=%s",
@@ -278,10 +295,13 @@ def create_app(settings: Settings | None = None):
                     created_at=datetime.now(UTC),
                     model_assessment=assessment,
                 ).model_dump(mode="json")
+                # Candidate (shadow) model: recorded beside the decision, never part of it. The decision above
+                # came from the rules and the serving assessment only.
+                candidate = candidate_record(outcome.candidate, rule_action, rule_reasons, action)
                 inserted = connection.execute(
                     "INSERT INTO transactions (id, merchant_id, external_id, idempotency_key, "
-                    "request_hash, request, decision, account_id, occurred_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "request_hash, request, decision, account_id, occurred_at, candidate_assessment) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                     "ON CONFLICT (merchant_id, idempotency_key) DO NOTHING RETURNING id",
                     (
                         decision["transaction_id"],
@@ -293,6 +313,7 @@ def create_app(settings: Settings | None = None):
                         Jsonb(decision),
                         transaction.account_id,
                         transaction.occurred_at,
+                        Jsonb(candidate) if candidate is not None else None,
                     ),
                 ).fetchone()
                 if inserted is None:

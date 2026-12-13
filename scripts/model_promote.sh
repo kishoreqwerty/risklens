@@ -5,6 +5,11 @@
 #   ./scripts/model_promote.sh validate artifacts/models/X  # the API's own startup checks, in the API image
 #   ./scripts/model_promote.sh promote  artifacts/models/X  # validate -> recreate the API -> verify -> record
 #   ./scripts/model_promote.sh rollback                     # back to the bundle that served before the last promotion
+#   ./scripts/model_promote.sh shadow   artifacts/models/Y  # score Y in shadow beside the serving model (no decision change)
+#   ./scripts/model_promote.sh shadow-off                   # stop shadow scoring
+#   ./scripts/model_promote.sh shadow-report                # paired scores, disagreements, failures (database)
+#
+# promote/rollback recreate the API without a candidate unless MODEL_CANDIDATE_BUNDLE_PATH is set in .env or the shell.
 #
 # Uses the existing deployment mechanism: MODEL_BUNDLE_PATH=<dir> docker compose up -d --wait api (the API is
 # recreated, a short outage). A candidate that fails validation is refused before the API is touched, so the
@@ -55,8 +60,27 @@ switch() {  # target dir ("" = rules-only), expected version, action
   echo "$3 complete: the API serves $2"
 }
 
+shadow_switch() {  # candidate dir ("" = off), expected candidate version or none
+  serving_path=$(docker compose exec -T api printenv MODEL_BUNDLE_PATH 2>/dev/null || true)
+  serving=$(serving_version) || fail "the API at $API_URL is not reachable; nothing changed"
+  echo "shadow: serving $serving (${serving_path:-no bundle}) unchanged; candidate -> ${1:-none}"
+  MODEL_BUNDLE_PATH="$serving_path" MODEL_CANDIDATE_BUNDLE_PATH="$1" docker compose up -d --wait api \
+    || fail "the API did not come back; check docker compose logs api"
+  host verify --api "$API_URL" --expect "$serving" || fail "the serving model changed; roll back with: $0 rollback"
+  host verify-candidate --api "$API_URL" --expect "$2" || fail "candidate is not ${2}; see GET /health/model"
+  configured=$(grep -E '^MODEL_CANDIDATE_BUNDLE_PATH=' .env 2>/dev/null | tail -1 | cut -d= -f2-)
+  [ "$configured" = "$1" ] || echo "NOTE: .env has MODEL_CANDIDATE_BUNDLE_PATH='${configured}'; a later 'docker compose up'" \
+    "will use that instead." >&2
+}
+
 case "${1:-}" in
   status) host status --api "$API_URL" ;;
+  shadow)
+    [ $# -eq 2 ] || fail "usage: $0 shadow <bundle-dir>"
+    out=$(validate "$2") || fail "REFUSED: candidate $2 failed validation (reason above). The API was not touched."
+    shadow_switch "$2" "$(field "$out" model_version)" ;;
+  shadow-off) shadow_switch "" none ;;
+  shadow-report) shift; docker compose exec -T api python -m scripts.model_promote shadow-report "$@" ;;
   validate)
     [ $# -eq 2 ] || fail "usage: $0 validate <bundle-dir>"
     validate "$2" ;;
@@ -76,5 +100,5 @@ case "${1:-}" in
       version=rules-only
     fi
     switch "$path" "$version" rollback ;;
-  *) fail "usage: $0 status | validate <bundle-dir> | promote <bundle-dir> | rollback" ;;
+  *) fail "usage: $0 status | validate <dir> | promote <dir> | rollback | shadow <dir> | shadow-off | shadow-report" ;;
 esac

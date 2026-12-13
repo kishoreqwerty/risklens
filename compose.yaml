@@ -28,6 +28,8 @@ services:
       # Empty means rule-only decisions. Set in the shell or .env, e.g.
       # MODEL_BUNDLE_PATH=artifacts/models/<model_version>
       MODEL_BUNDLE_PATH: ${MODEL_BUNDLE_PATH:-}
+      # Optional candidate bundle scored in shadow beside the serving model; never affects decisions (Phase 7).
+      MODEL_CANDIDATE_BUNDLE_PATH: ${MODEL_CANDIDATE_BUNDLE_PATH:-}
       # Phase 3 feature sources. Defaults keep Phase 2 behavior (PostgreSQL, no shadow).
       FEATURE_SOURCE: ${FEATURE_SOURCE:-postgres}
       FEATURE_SHADOW_SOURCE: ${FEATURE_SHADOW_SOURCE:-}

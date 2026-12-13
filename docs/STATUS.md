@@ -434,7 +434,7 @@ A rebuild with freshly pulled base images gave the same baseline: upstream had n
 
 ### 10. Model promotion and rollback (2026-12-13, in the working tree, not committed)
 
-Spec item 5 asks for "a model promotion/rollback procedure" and to "use shadow scoring to evaluate changes". The procedure is done. **Evaluating a candidate by shadow scoring (running it beside the serving model on live traffic) is not done:** candidates are validated offline before the switch, and the Isolation Forest's existing shadow mode is unchanged.
+Spec item 5 asks for "a model promotion/rollback procedure" and to "use shadow scoring to evaluate changes". The procedure is done. Shadow evaluation of a candidate on live traffic was added afterwards (section 11).
 
 **What exists now** (reusing versioned bundles under `artifacts/models/`, `MODEL_BUNDLE_PATH` and an API recreate):
 - **`GET /health/model`:** which bundle the process serves (status, version, identity hash, thresholds, Isolation Forest mode). `ModelService.describe()` provides it.
@@ -481,10 +481,70 @@ Spec item 5 asks for "a model promotion/rollback procedure" and to "use shadow s
 
 **Limitations:**
 - **No zero-downtime switch:** about 3 s of unavailability per promotion; clients retry.
-- **No shadow evaluation of a candidate on live traffic** (see above).
+- **Shadow evaluation of a candidate on live traffic:** added in section 11.
 - **The deployed choice persists only once `.env` is updated:** the script warns but does not edit `.env`.
 - **The drill bundles are tiny synthetic models,** not fraud models; the drill exercises the mechanism, not model quality.
 - **Not exercised against the development API:** the procedure was not run against the development API or its bundles.
+
+### 11. Candidate shadow scoring (2026-12-13, in the working tree, not committed)
+
+This completes spec item 5's "use shadow scoring to evaluate changes". It reuses the scorer, `load_serving_bundle`, the decision snapshot and the promotion drill.
+
+**Behaviour:**
+- **Enabling:** `MODEL_CANDIDATE_BUNDLE_PATH`, unset by default and passed through Compose like `MODEL_BUNDLE_PATH`, loads a candidate with the serving checks.
+- **Same snapshot:** for each transaction the serving model scores, the candidate scores the **same `features` dict and `feature_as_of`**, right after they are computed. The result goes to the new column `transactions.candidate_assessment` (migration 015; `NULL` for every earlier transaction and whenever no candidate is configured):
+  - status, version, scores and the candidate's own threshold;
+  - `features_sha256` and `latency_ms`;
+  - `would_decide` (the same rules plus the candidate's threshold) and `agrees`.
+- **The decision is untouched:** decision, response, audit record and outbox event are built exactly as before from the rules and the serving assessment. Replays return the stored decision.
+- **Isolation:** load failures (`CANDIDATE_LOAD_FAILED`, which never raises, even with `MODEL_REQUIRED=true`) and scoring failures (`CANDIDATE_SCORING_ERROR`) are caught, recorded per transaction, counted, logged, shown in `GET /health/model` (`candidate.counts`, `last_error`) and in `risklens_candidate_scores_total{status}`.
+- **Tools:** `scripts/model_promote.sh shadow <dir> | shadow-off | shadow-report`.
+  - `shadow` validates first and keeps the serving bundle.
+  - `shadow-report` lists paired scores, disagreements, failures, latency, and checks each candidate fingerprint against the outbox event's `model_features`.
+- **Tests:** `tests/conftest.py`'s test-bundle recipe gained an optional `label_minor` (default unchanged), so tests and the drill can build a candidate that genuinely disagrees.
+
+**Drill** (`./scripts/model_promotion_drill.sh`, extended; final run 2026-12-13 04:39 UTC passed, as did the previous run at 04:35):
+- **Bundles:** A serves (label boundary 50,000); B shadows (boundary 90,000; both thresholds 0.5).
+- **Enabling:** `shadow bundle-b` recreated the API with A still serving (measured outage 2.78 s); `/health/model` showed A serving and B loaded as candidate.
+
+| Transactions | Decision (by A) | A probability | B probability | B would | Agrees |
+|---|---|---|---|---|---|
+| 30,000 × 2, plus 21 latency-batch transactions at 30,000 | allow | 0.0056 | 0.0032 | allow | yes |
+| 75,000 × 2 (opposite sides of 0.5) | **review** (`MODEL_FRAUD_SCORE_REVIEW`) | 0.9979 | 0.0032 | allow | **no** |
+| 150,000 × 2 (rule review) | review (`AMOUNT_REVIEW_THRESHOLD`) | 0.9979 | 0.9972 | review | yes |
+
+- **Report:** 27 pairs, all `scored` by both, and **27 of 27 with identical feature fingerprints** (candidate `features_sha256` equals the hash of the outbox event's `model_features`).
+- **Disagreements:** **2**, both at 75,000. In both, the decision is what A's own policy gives, so B could not change it.
+- **Candidate failures:**
+  - **Invalid candidate (tampered bundle):** the wrapper refused it (`REFUSED`, exit 1). Loaded directly by the API, as a misconfiguration would, `/health/model` showed `candidate: unavailable / CANDIDATE_LOAD_FAILED: ValueError: Checksum mismatch for artifact xgboost`. The next transaction was **still scored by A and stored**, with candidate record `unavailable / CANDIDATE_LOAD_FAILED`.
+  - **Candidate that loads but fails when scoring:** a valid copy of B (`…-faulty`) made to raise on every request-time score by a **drill-only** `sitecustomize` hook, mounted into the drill's API through a Compose override; no application code was changed for this. It loaded; both transactions were **scored by A and stored** (decision `review`) with candidate record `error / CANDIDATE_SCORING_ERROR`. `/health/model` showed `counts.error = 2` and `last_error: RuntimeError: drill fault injection: candidate inference failed`.
+- **`shadow-off`:** the next transaction was scored by A with `candidate_assessment` `NULL`.
+- **Overhead:**
+  - candidate scoring took **0.65 ms and 0.87 ms median** (max 5.0 and 9.0 ms) over 27 transactions in the two runs;
+  - client-side request latency (20 sequential requests after a warm-up) was 3.50 vs 3.38 ms and 4.28 vs 3.00 ms median, with vs without the candidate. Differences that small at this sample size are noise-level, so this is a behaviour check, not a performance measurement;
+  - each enable or disable recreates the API (2.3–3.1 s of unavailability measured).
+- **Unchanged parts of the drill also passed:** A → B → A promotions, the reread, and the refused invalid promotions. The drill's project, image, bundles, hook and override were removed (0 left); the development stack, `artifacts/models` and the live ledger were not touched.
+
+**Tests:**
+- `tests/test_candidate_shadow.py`, 8 new:
+  - disabled by default, recording nothing;
+  - same snapshot (fingerprint and `feature_as_of`) with B unable to change a review;
+  - the decision identical with and without a candidate;
+  - rule reviews unaffected;
+  - an invalid candidate isolated and visible (also with `MODEL_REQUIRED=true`);
+  - a scoring failure isolated and visible;
+  - a replay returning the original result after the candidate changed;
+  - not scored without a serving snapshot.
+- Focused regression run (candidate, promotion, scoring, model API, policy, API, validation): 80 passed.
+- `ruff check .`: clean.
+- **Full backend suite: 331 passed, 1 skipped** (the disabled paid live test) in 58.7 s.
+
+**Limitations:**
+- The candidate is scored only when the serving model produced a feature snapshot, so a first model cannot be shadowed from a rules-only deployment.
+- Counts in `/health/model` are per process and reset on restart; the durable record is the column.
+- Shadow scoring adds a small synchronous cost to each scored request.
+- The drill models are tiny synthetic bundles, and the comparison covers 27 transactions; it shows the mechanism, not candidate quality.
+- No automated promotion decision is derived from the report.
 
 ### Verification commands and results (2026-12-01)
 
@@ -503,7 +563,7 @@ Spec item 5 asks for "a model promotion/rollback procedure" and to "use shadow s
   - sustained or long load at higher rates, with published dispatch lateness;
   - backup/restore verification: done as a repeatable drill (section 8); no point-in-time recovery or scheduled backups;
   - container image scanning: done (section 9); both images pass (0 fixable HIGH/CRITICAL); unfixed findings reported;
-  - a model promotion/rollback procedure: done with a drill (section 10); shadow evaluation of candidates on live traffic not done;
+  - a model promotion/rollback procedure: done with a drill (section 10); candidate shadow scoring: done (section 11);
   - a final runbook, limitations section and demo script.
 - **Analyst sign-in:**
   - verified only with Dex locally;

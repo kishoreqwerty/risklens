@@ -12,9 +12,13 @@ later events are excluded, matching the training contract. Nothing is invented: 
 condition that would make features incomplete or wrong produces a rule-only fallback.
 """
 
+import hashlib
+import json
 import logging
 import math
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -44,6 +48,39 @@ class ScoringOutcome:
     assessment: ModelAssessment
     features: dict[str, float] | None = None
     shadow: dict | None = None
+    # Candidate (shadow) model result, recorded separately from the decision; None when no candidate is configured.
+    candidate: dict | None = None
+
+
+def features_sha256(features: dict) -> str:
+    """Fingerprint of a feature snapshot, comparable with the outbox event's model_features."""
+    return hashlib.sha256(json.dumps(features, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass
+class Candidate:
+    """A bundle scored in shadow beside the serving model (Phase 7). Never used for decisions.
+
+    `bundle`/`policy` are None when the configured candidate failed to load (`load_error` says why). Counters are
+    per process and reported by GET /health/model so an operator can see candidate failures."""
+
+    path: str
+    bundle: object = None
+    policy: PolicyConfig | None = None
+    load_error: str | None = None
+    counts: dict = field(default_factory=lambda: {"scored": 0, "error": 0, "invalid_features": 0, "not_scored": 0,
+                                                  "unavailable": 0})
+    last_error: str | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def count(self, status: str, error: str | None = None) -> None:
+        with self.lock:
+            self.counts[status] = self.counts.get(status, 0) + 1
+            if error:
+                self.last_error = error
+        from observability import metrics as obs
+
+        obs.CANDIDATE_SCORES.labels(status).inc()
 
 
 def load_serving_bundle(path):
@@ -188,7 +225,8 @@ SHADOW_STATUS = {"stale_features": "stale", "invalid_features": "invalid"}
 class ModelService:
     def __init__(self, bundle=None, policy: PolicyConfig | None = None, unavailable_reason: str | None = None,
                  max_lag_seconds: int = 60, history_max_rows: int = 2000, anomaly_policy_enabled: bool = False,
-                 primary=None, shadow=None):
+                 primary=None, shadow=None, candidate: Candidate | None = None):
+        self.candidate = candidate
         self.bundle = bundle
         self.policy = policy
         self.unavailable_reason = unavailable_reason
@@ -206,6 +244,7 @@ class ModelService:
             "anomaly_policy_enabled": settings.model_anomaly_policy_enabled,
         }
         options.update(history_sources(settings))
+        options["candidate"] = load_candidate(settings)
         if settings.model_bundle_path is None:
             log.info("No model bundle configured; decisions are rule-only")
             return cls(unavailable_reason="MODEL_NOT_CONFIGURED", **options)
@@ -235,6 +274,24 @@ class ModelService:
 
     def describe(self) -> dict:
         """What this process serves (GET /health/model; scripts/model_promote.py). No secrets or file contents."""
+        return {**self._describe_serving(), "candidate": self._describe_candidate()}
+
+    def _describe_candidate(self) -> dict | None:
+        c = self.candidate
+        if c is None:
+            return None
+        with c.lock:
+            counts, last_error = dict(c.counts), c.last_error
+        if c.bundle is None:
+            return {"status": "unavailable", "reason": "CANDIDATE_LOAD_FAILED", "error": c.load_error,
+                    "model_version": None, "path_name": c.path.rstrip("/").rsplit("/", 1)[-1], "counts": counts}
+        return {"status": "loaded", "reason": None, "model_version": c.bundle.version,
+                "identity_sha256": c.bundle.manifest.get("identity_sha256"),
+                "fraud_review_threshold": c.policy.fraud_review_threshold,
+                "bundle_directory": c.bundle.directory.name, "counts": counts, "last_error": last_error,
+                "requires": "a loaded serving model (it scores the serving model's feature snapshot)"}
+
+    def _describe_serving(self) -> dict:
         if self.bundle is None:
             return {"status": "unavailable", "reason": self.unavailable_reason, "model_version": None,
                     "anomaly_policy": "enabled" if self.anomaly_policy_enabled else "shadow",
@@ -248,7 +305,54 @@ class ModelService:
                 "anomaly_policy": "enabled" if self.policy.anomaly_policy_enabled else "shadow",
                 "feature_source": self.primary.name, "bundle_directory": self.bundle.directory.name}
 
-    def _fallback(self, status, reason, as_of=None, source=None, shadow=None):
+    def _not_scored(self, reason: str) -> dict | None:
+        """Candidate record when the serving model produced no feature snapshot (rule-only fallback)."""
+        c = self.candidate
+        if c is None:
+            return None
+        status = "unavailable" if c.bundle is None else "not_scored"
+        c.count(status)
+        return {"status": status, "reason": "CANDIDATE_LOAD_FAILED" if c.bundle is None else reason,
+                "model_version": c.bundle.version if c.bundle is not None else None, "fraud_probability": None,
+                "anomaly_score": None}
+
+    def _score_candidate(self, features: dict, category: str, as_of, source: str) -> dict | None:
+        """Score the candidate on the serving model's feature snapshot. Never raises; failures are recorded."""
+        c = self.candidate
+        if c is None:
+            return None
+        if c.bundle is None:
+            c.count("unavailable")
+            return {"status": "unavailable", "reason": "CANDIDATE_LOAD_FAILED", "model_version": None,
+                    "fraud_probability": None, "anomaly_score": None}
+        started = time.perf_counter()
+        record = {"model_version": c.bundle.version, "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                  "feature_as_of": as_of.isoformat() if as_of else None, "feature_source": source,
+                  "features_sha256": None, "fraud_probability": None, "anomaly_score": None,
+                  "fraud_review_threshold": c.policy.fraud_review_threshold, "reason": None}
+        try:
+            record["features_sha256"] = features_sha256(features)
+            categories = c.bundle.preprocessor.categories
+            if category not in categories[:-1]:
+                record.update(status="invalid_features", reason="CATEGORY_NOT_IN_CANDIDATE_VOCABULARY")
+            else:
+                matrix = np.array([encode(features, category, categories)])
+                probability = float(c.bundle.fraud_probability(matrix)[0])
+                if not (math.isfinite(probability) and 0 <= probability <= 1):
+                    raise ValueError(f"candidate probability out of range: {probability}")
+                anomaly = float(c.bundle.anomaly_score(matrix)[0])
+                record.update(status="scored", fraud_probability=probability,
+                              anomaly_score=anomaly if math.isfinite(anomaly) else None)
+        except Exception as error:  # noqa: BLE001 - a candidate must never affect the serving decision
+            message = f"{type(error).__name__}: {error}"[:300]
+            log.warning("Candidate model %s failed to score: %s", c.bundle.version, message)
+            record.update(status="error", reason="CANDIDATE_SCORING_ERROR", error=message,
+                          fraud_probability=None, anomaly_score=None)
+        record["latency_ms"] = round((time.perf_counter() - started) * 1000, 3)
+        c.count(record["status"], record.get("error"))
+        return record
+
+    def _fallback(self, status, reason, as_of=None, source=None, shadow=None, candidate=None):
         provenance = {}
         if self.bundle is not None:
             provenance = {
@@ -258,7 +362,8 @@ class ModelService:
             }
         assessment = ModelAssessment(status=status, feature_as_of=as_of, fallback_reason=reason, feature_source=source,
                                      anomaly_policy_enabled=self.anomaly_policy_enabled, **provenance)
-        return ScoringOutcome(assessment, shadow=shadow)
+        return ScoringOutcome(assessment, shadow=shadow,
+                              candidate=candidate if candidate is not None else self._not_scored(reason))
 
     def _shadow(self, connection, merchant_id, transaction) -> dict | None:
         """Shadow feature source: recorded in the event only, never used for the decision."""
@@ -303,14 +408,16 @@ class ModelService:
                                     result.history)
         if not all(math.isfinite(value) for value in features.values()):
             return self._fallback("invalid_features", "NON_FINITE_FEATURE", as_of, result.source, shadow)
+        # Same snapshot (features, feature_as_of) for the candidate; its result never reaches the policy.
+        candidate = self._score_candidate(features, transaction.merchant_category, as_of, result.source)
         matrix = np.array([encode(features, transaction.merchant_category, self.bundle.preprocessor.categories)])
         try:
             probability = float(self.bundle.fraud_probability(matrix)[0])
         except Exception:
             log.exception("XGBoost scoring failed")
-            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of, result.source, shadow)
+            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of, result.source, shadow, candidate)
         if not (math.isfinite(probability) and 0 <= probability <= 1):
-            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of, result.source, shadow)
+            return self._fallback("unavailable", "MODEL_SCORING_ERROR", as_of, result.source, shadow, candidate)
         try:
             anomaly = float(self.bundle.anomaly_score(matrix)[0])
             anomaly = anomaly if math.isfinite(anomaly) else None
@@ -328,7 +435,28 @@ class ModelService:
             anomaly_score=anomaly,
             anomaly_policy_enabled=self.anomaly_policy_enabled,
         )
-        return ScoringOutcome(assessment, features, shadow)
+        return ScoringOutcome(assessment, features, shadow, candidate)
+
+
+def load_candidate(settings) -> Candidate | None:
+    """Load the optional candidate bundle with the serving checks; a failure is recorded, never raised."""
+    path = settings.model_candidate_bundle_path
+    if path is None:
+        return None
+    try:
+        bundle = load_serving_bundle(path)
+        policy = PolicyConfig(fraud_review_threshold=manifest_threshold(bundle.manifest, "fraud_review"),
+                              anomaly_review_threshold=manifest_threshold(bundle.manifest, "anomaly_review"),
+                              anomaly_policy_enabled=settings.model_anomaly_policy_enabled)
+        if not 0 < policy.fraud_review_threshold < 1:
+            raise BundleValidationError("Candidate fraud threshold is out of range")
+    except Exception as error:  # noqa: BLE001 - a broken candidate never affects serving
+        message = f"{type(error).__name__}: {error}"[:300]
+        log.error("Candidate model bundle failed to load; shadow scoring is off: %s", message)
+        return Candidate(path=str(path), load_error=message)
+    log.info("Loaded candidate model %s in shadow (fraud threshold %.6g); it never affects decisions",
+             bundle.version, policy.fraud_review_threshold)
+    return Candidate(path=str(path), bundle=bundle, policy=policy)
 
 
 def history_sources(settings) -> dict:

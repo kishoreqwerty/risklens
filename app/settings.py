@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     # true: refuse to start if the configured bundle fails validation.
     # false: start, log the error, and record MODEL_LOAD_FAILED on each decision.
     model_required: bool = False
+    # Optional candidate bundle scored in shadow (Phase 7): same decision-time features as the serving model,
+    # recorded separately (transactions.candidate_assessment), never used for the decision. Unset = disabled.
+    # A candidate that fails to load or score never affects serving (even with MODEL_REQUIRED=true).
+    model_candidate_bundle_path: Path | None = None
     # Unset thresholds use the validation-selected values in the bundle manifest.
     model_fraud_review_threshold: float | None = Field(default=None, gt=0, lt=1)
     model_anomaly_review_threshold: float | None = None
@@ -76,7 +80,7 @@ class Settings(BaseSettings):
     # Must be true whenever the dashboard is served over HTTPS (any deployment).
     session_cookie_secure: bool = False
 
-    @field_validator("model_bundle_path", "model_fraud_review_threshold", "model_anomaly_review_threshold",
+    @field_validator("model_bundle_path", "model_candidate_bundle_path", "model_fraud_review_threshold", "model_anomaly_review_threshold",
                      "oidc_issuer", "oidc_internal_url", "oidc_client_id", "oidc_client_secret", "oidc_redirect_uri",
                      mode="before")
     @classmethod

@@ -12,6 +12,10 @@
 #   reread   the three stage 1-3 transactions: stored version, scores and thresholds unchanged (API and SQL)
 #   invalid  promote a tampered and an incompatible bundle: refused with an error, API not recreated, still A,
 #            and a new transaction is scored by A
+#   shadow   with A serving, score B in shadow (model_promote.sh shadow): same features, paired scores, 75,000
+#            transactions where A reviews and B would allow (B cannot change the decision), report and overhead;
+#            then an invalid candidate and a candidate that fails at request time (drill-only fault hook):
+#            A's decision is still served and stored, and the failure shows in /health/model; then shadow-off
 #
 # Outage per switch is measured by polling /health/ready every 0.1 s. Results go to a private temporary
 # directory. The development stack, its volumes, artifacts/models and the live ledger are never touched.
@@ -31,7 +35,7 @@ unset MODEL_BUNDLE_PATH
 FAILED=""
 log() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$OUT/events.log"; }
 check() { if [ "$2" = true ]; then log "check: $1"; else log "CHECK FAILED: $1"; FAILED="$FAILED|$1"; fi; }
-jq_() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {}, {'d': d}))" "$1" "$2"; }
+jq_() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {'d': d}))" "$1" "$2"; }
 
 cleanup() {
   docker compose logs api > "$OUT/log-api.txt" 2>&1
@@ -98,7 +102,40 @@ docker compose build -q api >> "$OUT/events.log" 2>&1 || { log "build failed"; e
 docker run --rm -v "$REPO":/app -e PYTHONDONTWRITEBYTECODE=1 "$COMPOSE_PROJECT_NAME-api" \
   python -m scripts.model_promotion_drill make-bundles --out "$D" --tag "$SUFFIX" > "$OUT/bundles.json" || { log "bundle build failed"; exit 1; }
 A=$(jq_ "$OUT/bundles.json" "d['a']"); B=$(jq_ "$OUT/bundles.json" "d['b']")
-log "bundles: A=$A B=$B (+ invalid-checksum, invalid-schema)"
+F=$(jq_ "$OUT/bundles.json" "d['faulty']")
+log "bundles: A=$A B=$B (+ invalid-checksum, invalid-schema, candidate-faulty)"
+# Drill-only fault injection for the candidate-failure case, mounted into this project's API only through a
+# Compose override: a bundle whose version ends in "-faulty" passes its startup probe, then raises on every score.
+mkdir -p "$D/hooks"
+cat > "$D/hooks/sitecustomize.py" <<'HOOK'
+import os
+import sys
+
+sys.path.append(os.getcwd())  # site runs before the working directory (/app) is on sys.path
+import ml.registry as _registry  # noqa: E402
+
+_original, _probed = _registry.Bundle.fraud_probability, set()
+
+
+def _fraud_probability(self, matrix):
+    if str(self.manifest.get("model_version", "")).endswith("-faulty"):
+        if id(self) in _probed:
+            raise RuntimeError("drill fault injection: candidate inference failed")
+        _probed.add(id(self))  # the load-time probe succeeds, so the bundle loads
+    return _original(self, matrix)
+
+
+_registry.Bundle.fraud_probability = _fraud_probability
+HOOK
+cat > "$D/compose.override.yaml" <<OVERRIDE
+services:
+  api:
+    environment:
+      PYTHONPATH: /drill-hooks
+    volumes:
+      - ./$D/hooks:/drill-hooks:ro
+OVERRIDE
+export COMPOSE_FILE="compose.yaml:$D/compose.override.yaml"
 docker compose up -d --wait db >> "$OUT/events.log" 2>&1 || exit 1
 docker compose run --rm -T api python -m app.database >> "$OUT/events.log" 2>&1 || { log "migration failed"; exit 1; }
 docker compose up -d --wait api >> "$OUT/events.log" 2>&1 || { log "API did not start"; exit 1; }
@@ -152,6 +189,92 @@ for bad in invalid-checksum invalid-schema; do
   submit "after-$bad"; check "$bad: next transaction scored by $(version_of "after-$bad")" "$(scored_by "after-$bad" "$A")"
 done
 
+# ---- Candidate shadow scoring: A serves, B shadows -------------------------------------------------------------------
+cand() {  # label -> stored candidate_assessment JSON (empty when NULL)
+  docker compose exec -T db psql -U risklens -d risklens -At -c \
+    "SELECT candidate_assessment FROM transactions WHERE id = '$(jq_ "$OUT/tx-$1.json" "d['decision']['transaction_id']")'"
+}
+cand_field() { cand "$1" | python3 -c "import json,sys; c=json.load(sys.stdin); print(c.get('$2'))"; }
+SINCE=$(docker compose exec -T db psql -U risklens -d risklens -At -c "SELECT now()")
+switch shadow-b shadow "$D/bundle-b"; rc=$?
+check "shadow B enabled with A still serving (exit $rc)" "$([ $rc -eq 0 ] && echo true || echo false)"
+python3 scripts/model_promote.py verify-candidate --api "$API_URL" --expect "$B" > "$OUT/shadow-health.json" 2>&1
+check "/health/model: serving $A, candidate $B loaded" "$([ $? -eq 0 ] && echo true || echo false)"
+for amount in 30000 75000 150000; do for i in 1 2; do
+  docker compose exec -T api python -m scripts.model_promotion_drill submit --label "shadow-$amount-$i" --amount "$amount" \
+    > "$OUT/tx-shadow-$amount-$i.json" 2>> "$OUT/events.log"
+  check "shadow $amount #$i: decision $(jq_ "$OUT/tx-shadow-$amount-$i.json" "d['decision']['decision']") scored by $(version_of "shadow-$amount-$i"); candidate would $(cand_field "shadow-$amount-$i" would_decide)" \
+    "$(scored_by "shadow-$amount-$i" "$A")"
+done; done
+docker compose exec -T api python -m scripts.model_promotion_drill submit-batch --label lat-shadow --n 20 > "$OUT/latency-shadow.json"
+./scripts/model_promote.sh shadow-report --since "$SINCE" > "$OUT/shadow-report.json" 2>> "$OUT/events.log"
+python3 - "$OUT" "$A" "$B" > "$OUT/shadow-checks.txt" <<'CHECKS'
+import json, sys
+out, a, b = sys.argv[1:]
+r = json.load(open(f"{out}/shadow-report.json"))
+pairs = [p for p in r["pairs"] if p["candidate_status"] == "scored"]
+
+
+def above(p, who):
+    return p[f"{who}_probability"] >= p[f"{who}_threshold"]
+
+
+def own_policy(p):  # what the serving model alone decides below the 100,000 rule threshold
+    return "review" if above(p, "serving") else "allow"
+
+
+opposite = [p for p in pairs if above(p, "serving") != above(p, "candidate")]
+checks = {
+    "all_pairs_scored_by_both": len(pairs) == r["transactions"] and len(pairs) > 0
+    and all(p["serving_version"] == a and p["candidate_version"] == b for p in pairs),
+    "same_features_for_every_pair": r["same_features"] == len(pairs) and r["different_features"] == 0,
+    "opposite_sides_present": len(opposite) >= 2,
+    "candidate_never_changed_a_decision": all(p["decision"] == own_policy(p) and p["agrees"] is False
+                                              for p in opposite),
+}
+print(json.dumps({"checks": checks, "pairs": len(pairs), "opposite_sides": len(opposite),
+                  "decision_disagreements": r["decision_disagreements"], "candidate_status": r["candidate_status"],
+                  "candidate_latency_ms": r["candidate_latency_ms"]}))
+CHECKS
+for name in all_pairs_scored_by_both same_features_for_every_pair opposite_sides_present candidate_never_changed_a_decision; do
+  check "shadow report: $name" "$(jq_ "$OUT/shadow-checks.txt" "str(d['checks']['$name']).lower()")"
+done
+log "shadow report: $(jq_ "$OUT/shadow-checks.txt" "dict((k, d[k]) for k in ['pairs', 'opposite_sides', 'decision_disagreements', 'candidate_status', 'candidate_latency_ms'])")"
+
+# Invalid candidate: the wrapper refuses it; loaded directly (a misconfiguration), the API isolates it.
+./scripts/model_promote.sh shadow "$D/invalid-checksum" > "$OUT/shadow-invalid-gate.log" 2>&1; rc=$?
+check "wrapper refuses an invalid candidate (exit $rc)" "$([ $rc -ne 0 ] && grep -q REFUSED "$OUT/shadow-invalid-gate.log" && echo true || echo false)"
+MODEL_BUNDLE_PATH="$D/bundle-a" MODEL_CANDIDATE_BUNDLE_PATH="$D/invalid-checksum" docker compose up -d --wait api >> "$OUT/events.log" 2>&1
+python3 scripts/model_promote.py status --api "$API_URL" > "$OUT/health-invalid-candidate.json"
+check "invalid candidate loaded directly: serving $(jq_ "$OUT/health-invalid-candidate.json" "d['model_version']"), candidate $(jq_ "$OUT/health-invalid-candidate.json" "d['candidate']['reason']"): $(jq_ "$OUT/health-invalid-candidate.json" "d['candidate']['error'][:80]")" \
+  "$(jq_ "$OUT/health-invalid-candidate.json" "str(d['model_version'] == '$A' and d['candidate']['status'] == 'unavailable').lower()")"
+submit cand-invalid; check "invalid candidate: transaction still scored by $(version_of cand-invalid) and stored" "$(scored_by cand-invalid "$A")"
+check "invalid candidate: stored candidate record $(cand_field cand-invalid status) / $(cand_field cand-invalid reason)" \
+  "$([ "$(cand_field cand-invalid reason)" = CANDIDATE_LOAD_FAILED ] && echo true || echo false)"
+
+# Candidate that loads but fails at request time.
+MODEL_BUNDLE_PATH="$D/bundle-a" MODEL_CANDIDATE_BUNDLE_PATH="$D/candidate-faulty" docker compose up -d --wait api >> "$OUT/events.log" 2>&1
+python3 scripts/model_promote.py verify-candidate --api "$API_URL" --expect "$F" > /dev/null 2>&1
+check "faulty candidate loads ($F)" "$([ $? -eq 0 ] && echo true || echo false)"
+for i in 1 2; do
+  submit "cand-faulty-$i"
+  check "faulty candidate #$i: transaction scored by $(version_of "cand-faulty-$i"), decision $(jq_ "$OUT/tx-cand-faulty-$i.json" "d['decision']['decision']")" "$(scored_by "cand-faulty-$i" "$A")"
+done
+check "faulty candidate: stored record $(cand_field cand-faulty-1 status) / $(cand_field cand-faulty-1 reason)" \
+  "$([ "$(cand_field cand-faulty-1 reason)" = CANDIDATE_SCORING_ERROR ] && echo true || echo false)"
+python3 scripts/model_promote.py status --api "$API_URL" > "$OUT/health-faulty-candidate.json"
+check "faulty candidate visible in /health/model: counts $(jq_ "$OUT/health-faulty-candidate.json" "d['candidate']['counts']"), last_error '$(jq_ "$OUT/health-faulty-candidate.json" "d['candidate']['last_error']")'" \
+  "$(jq_ "$OUT/health-faulty-candidate.json" "str(d['candidate']['counts']['error'] == 2 and 'fault injection' in d['candidate']['last_error']).lower()")"
+
+# Shadow off: no candidate record; request latency without a candidate for comparison.
+switch shadow-off shadow-off; rc=$?
+check "shadow-off (exit $rc)" "$([ $rc -eq 0 ] && echo true || echo false)"
+submit after-shadow-off
+check "after shadow-off: transaction scored by $(version_of after-shadow-off) with no candidate record" \
+  "$([ "$(scored_by after-shadow-off "$A")" = true ] && [ -z "$(cand after-shadow-off)" ] && echo true || echo false)"
+docker compose exec -T api python -m scripts.model_promotion_drill submit-batch --label lat-off --n 20 > "$OUT/latency-off.json"
+log "request latency (client, 20 sequential after warm-up): with candidate median $(jq_ "$OUT/latency-shadow.json" "d['median_ms']") ms, p90 $(jq_ "$OUT/latency-shadow.json" "d['p90_ms']") ms; without: median $(jq_ "$OUT/latency-off.json" "d['median_ms']") ms, p90 $(jq_ "$OUT/latency-off.json" "d['p90_ms']") ms"
+
 python3 - "$OUT" "$A" "$B" "$FAILED" <<'EOF'
 import json, sys
 out, a, b, failed = sys.argv[1:]
@@ -163,6 +286,18 @@ summary = {"bundle_a": a, "bundle_b": b, "failed": [f for f in failed.split("|")
                                    ("status", "model_version", "fraud_probability", "anomaly_score",
                                     "fraud_review_threshold", "anomaly_policy_enabled", "fallback_reason")}}
                             for l, t in txs.items()}}
+report = json.load(open(f"{out}/shadow-report.json"))
+summary["shadow"] = {
+    "checks": json.load(open(f"{out}/shadow-checks.txt")),
+    "pairs": [{k: p[k] for k in ("decision", "serving_probability", "candidate_probability", "would_decide", "agrees",
+                                  "same_features", "latency_ms")} for p in report["pairs"]],
+    "latency_with_candidate": json.load(open(f"{out}/latency-shadow.json")),
+    "latency_without_candidate": json.load(open(f"{out}/latency-off.json")),
+    "invalid_candidate_health": json.load(open(f"{out}/health-invalid-candidate.json"))["candidate"],
+    "faulty_candidate_health": json.load(open(f"{out}/health-faulty-candidate.json"))["candidate"],
+}
+for k in ("latency_with_candidate", "latency_without_candidate"):
+    summary["shadow"][k].pop("transaction_ids", None)
 open(f"{out}/summary.json", "w").write(json.dumps(summary, indent=2) + "\n")
 EOF
 cp "$PROMOTION_LOG" "$OUT/promotions.jsonl" 2>/dev/null
