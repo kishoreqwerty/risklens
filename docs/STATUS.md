@@ -147,9 +147,35 @@ How to read the table:
   - Earlier, the first full run, before the fixture race was found, also gave 272 passed, 1 skipped. One full run before the fix gave 1 failed, 271 passed, 1 skipped. Its failing test was not captured; the only failure reproduced in repeated targeted runs was the fixture race above.
   - Host load was high (1-minute load average about 20), so run times varied from 71 s to 304 s. An export of `HEAD` without pooling and the pooled tree took 58.3 s and 24.8 s, run one after the other, for `test_investigation.py` plus `test_api.py`. No speed difference is attributed to pooling.
   - The development database and the live ledger were not touched. No paid calls.
+- **Configurable since then:** `DB_POOL_MAX_SIZE` (default 5, 1–100) and `DB_POOL_TIMEOUT_SECONDS` (default 2.0, more than 0 and up to 60). Both apply per API process, and invalid values stop startup; see docs/OPERATIONS.md.
+- **PostgreSQL restart measurement (one run, 2026-12-13 00:43 UTC):**
+  - **Setup:**
+    - A disposable stack built the way `scripts/reliability_check.sh` builds one: per-run container names and network, memory limits, readiness loops, and its resource guard (load 11.97 against a limit of 15; Docker memory 82% against 85%).
+    - Only PostgreSQL and the API ran. The API ran the working tree, mounted read-only, with the default pool (5 connections, 2.0 s) and no restart policy.
+    - A probe container on the same network sent authenticated `GET /v1/cases?limit=1` at a fixed 5 requests/s with a 5 s client timeout. In parallel it opened a fresh connection and ran `SELECT 1` every 0.2 s.
+    - After a warm-up of 10 consecutive 200s and 5 s of baseline, only PostgreSQL was restarted (`docker restart -t 10`; PostgreSQL logged a fast shutdown). Probing stopped after 5 consecutive 200s once the database was ready, with a 60 s limit that was not reached.
+  - **Timeline:** time 0 is when the host started the restart. A fresh `SELECT 1` first failed at 0.31 s and succeeded again at **0.78 s**, which marks the database as ready. PostgreSQL's own log shows the fast shutdown at 41.929 and "ready to accept connections" at 42.547 (UTC seconds).
+  - **Results by phase:**
+
+    | Phase | Requests | 200 | 503 | Other HTTP errors | Client timeouts |
+    | --- | --- | --- | --- | --- | --- |
+    | Before the restart | 27 | 27 | 0 | 0 | 0 |
+    | Restart until the database was ready | 4 | 2 | 2 | 0 | 0 |
+    | After the database was ready | 5 | 5 | 0 | 0 | 0 |
+
+    The two 503s came back in 8–9 ms. Each corresponds to one "discarding closed connection" warning from the pool for the two connections it held (it had grown to 2 at startup), so they were not checkout timeouts. One request sent at 0.67 s waited 585 ms inside the API and then returned 200 once the pool reconnected.
+  - **Recovery:**
+    - The first request sent after the database was ready returned 200, 0.09 s after readiness. That request began the 5 consecutive 200s.
+    - The fifth of those finished 0.90 s after readiness, which is set by the 5 requests/s probe rate.
+    - **The API recovered without a restart:** restart count 0, the same start time before and after, and still running.
+  - **Limits of this measurement:** one run, low rate, two pooled connections, timing resolution of 0.2 s.
+    - The restart-begin time comes from the host clock; all other times come from the probe container's clock.
+    - A first attempt was invalid: the probe read the restart marker while the host was still writing it, and crashed. The marker is now written atomically.
+    - A second attempt was stopped by the resource guard before probing (load 16.0 against 15).
+    - The scripts are in the session scratchpad, not the repository.
+    - No application code was changed for this measurement.
 - **Not done:**
-  - The pool size and wait time are fixed in code (5 connections, 2 s), not configurable.
-  - There is no connection check on borrow. After a PostgreSQL restart, each stale idle connection can fail one request with 503 before the pool discards it. Previously, a new connection per request recovered at once.
+  - There is no connection check on borrow. As measured above, a restart costs about one fast 503 per pooled connection, only until the database is ready again. A larger or busier pool would lose more requests this way; that was not measured.
   - The metrics collector does not use the pool.
   - Pool behaviour under sustained load and in the isolated reliability check (`scripts/reliability_check.sh`) has not been measured.
   - The running development API container still runs the previous image until it is rebuilt.
