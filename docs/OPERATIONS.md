@@ -23,6 +23,34 @@ The API borrows PostgreSQL connections from a pool. Two settings control it (`.e
 - **503s with a healthy database** mean every connection was busy for the whole timeout. Raise `DB_POOL_MAX_SIZE` only if the database has connections to spare; otherwise add capacity or reduce load. A longer timeout trades 503s for slower responses.
 - **After a PostgreSQL restart,** a request can still get one 503 for each stale pooled connection. The pool discards the connection and the next request reconnects.
 
+## API request limits (body size and per-merchant rate)
+
+Set these in `.env` or the API container's environment. The API reads them at startup, so recreate it after a change.
+
+| Setting | Default | Allowed | Meaning |
+| --- | --- | --- | --- |
+| `MAX_REQUEST_BODY_BYTES` | `65536` | 1,024 – 10,485,760 | Larger bodies get 413 on every route, before authentication or any database access. |
+| `RATE_LIMIT_REQUESTS` | `1200` | 0 – 1,000,000 | Requests per merchant per window on the merchant-authenticated `/v1` routes; `0` turns the rate limit off. |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | 1 – 3,600 | Fixed window length. Over the limit: 429 with `Retry-After`. |
+
+- **Routes:**
+  - **Rate-limited:** every `/v1` route except `/v1/whoami`: transactions (submit, get, list), overview, transaction summaries, cases, evidence, history, dispositions, investigations and questions (start, list, get) and job evidence.
+  - **Not rate-limited:** `/health/*`, `/auth/*` and `/v1/whoami`.
+  - **Body size:** applies to every route.
+  - Details and example responses: docs/API.md, "Request limits".
+- **Keying:** by the authenticated merchant (the API key's merchant, or the merchant an analyst acts for). One merchant's limit never affects another merchant. The service key and the signed-in analysts of a merchant share one budget.
+- **Shared across processes:** counts live in PostgreSQL (`api_rate_limits`, migration 013). Every API process, uvicorn worker and container counts against the same limit, with no extra service, so the default Compose stack is still just `db` and `api`.
+  - Each limited request does one atomic insert-or-increment on the merchant's row for the current window, so concurrent requests cannot over-admit.
+  - Each merchant keeps one row, because finished windows are deleted when a new window starts.
+  - Windows are computed from each API host's clock, so keep hosts on NTP.
+- **Fixed windows** allow up to 2 × the limit in a short burst across a window boundary. Rejected requests still count until the window ends.
+- **When the counter is unavailable:** if PostgreSQL cannot be reached or the update fails, limited routes return 503 ("Database unavailable; retry safely with the same idempotency key"). That is the same as any other database failure on those routes, all of which need PostgreSQL anyway; nothing is processed unlimited. If the table is missing (migration 013 not applied), the API refuses to start while the rate limit is on.
+- **Monitoring:** `risklens_http_limited_total{reason="body_too_large"|"rate_limited"}` (with `METRICS_PORT`). 413 and 429 also appear in `risklens_http_requests_total` as status class `4xx`.
+- **Tools that send faster than the default:**
+  - `scripts/reliability_check.sh` turns the limit off for its isolated API (`RATE_LIMIT_REQUESTS=0`), because it drives up to 80 requests/s through two merchants.
+  - For a fast dataset replay (`scripts/replay_dataset.py`, sequential) against the development API, set `RATE_LIMIT_REQUESTS=0` or a higher value in `.env` and recreate the API first. Otherwise requests over 20/s on average get 429 and count as replay errors.
+- **Upgrading:** apply migration 013 before starting the new API image: `docker compose run --rm api python -m app.database`.
+
 ## Database authentication fails after changing .env
 
 The PostgreSQL volume retains its initial password. Restore the original local .env or deliberately change the database role password. Re-running setup_local.py preserves the file. Avoid deleting a volume with useful data.
@@ -307,11 +335,11 @@ Check `docker stats --no-stream`. All Compose projects share one Docker Desktop 
 
 ## Upgrading to Phase 7
 
-Data and volumes are kept. Migration 011 adds the analyst tables (memberships, membership events, sessions, sign-in requests); migration 012 adds three nullable columns to `investigation_jobs` (`waiting_reason`, `waiting_detail`, `waiting_since`). Neither changes existing rows. Rebuild every RiskLens image so all services run the same code:
+Data and volumes are kept. Migration 011 adds the analyst tables (memberships, membership events, sessions, sign-in requests); migration 012 adds three nullable columns to `investigation_jobs` (`waiting_reason`, `waiting_detail`, `waiting_since`); migration 013 adds the rate-limit counter table `api_rate_limits`. None of them changes existing rows. With the rate limit on (the default), the API refuses to start until 013 is applied. Rebuild every RiskLens image so all services run the same code:
 
 ```sh
 docker compose --profile investigation --profile streaming build
-docker compose run --rm api python -m app.database          # migrations 011-012
+docker compose run --rm api python -m app.database          # migrations 011-013
 docker compose up -d --wait api
 ```
 

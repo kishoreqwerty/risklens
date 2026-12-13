@@ -19,6 +19,7 @@ from psycopg_pool import ConnectionPool
 from app import auth as authz
 from app import cases
 from app.database import connect
+from app.limits import BodySizeLimit, RateLimiter
 from app.model_policy import apply_policy
 from app.oidc import OIDCClient, SignInError
 from app.rules import Rules
@@ -76,6 +77,8 @@ def create_app(settings: Settings | None = None):
             pool.open()
             with pool.connection() as connection:
                 connection.execute("SELECT id FROM transactions LIMIT 0")
+                if settings.rate_limit_requests:  # migration 013; fail at startup, not on every request
+                    connection.execute("SELECT 1 FROM api_rate_limits LIMIT 0")
             app.state.db_pool = pool
             if obs.start_server_from_env():
                 obs.register_once(
@@ -87,6 +90,8 @@ def create_app(settings: Settings | None = None):
             pool.close()
 
     app = FastAPI(title="RiskLens", version="0.3.0", lifespan=lifespan)
+    # Added before the metrics middleware below, so it runs inside it: 413s are counted in HTTP metrics.
+    app.add_middleware(BodySizeLimit, max_bytes=settings.max_request_body_bytes)
 
     @app.middleware("http")
     async def observe(request, call_next):
@@ -112,8 +117,18 @@ def create_app(settings: Settings | None = None):
     def database():
         return app.state.db_pool.connection()
 
+    # Per-merchant rate limit (app/limits.py), applied after authentication on every route that uses
+    # principal_for / merchant_for, i.e. every /v1 route except /v1/whoami. Tests may replace the clock.
+    app.state.rate_limiter = RateLimiter(settings, database)
+
     def principal_for(permission: str):
-        return authz.require(permission, settings, database)
+        check = authz.require(permission, settings, database)
+
+        def limited(principal: Annotated[authz.Principal, Depends(check)]) -> authz.Principal:
+            app.state.rate_limiter.check(principal.merchant_id)
+            return principal
+
+        return limited
 
     def merchant_for(permission: str):
         check = principal_for(permission)

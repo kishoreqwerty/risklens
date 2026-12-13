@@ -180,6 +180,71 @@ How to read the table:
   - Pool behaviour under sustained load and in the isolated reliability check (`scripts/reliability_check.sh`) has not been measured.
   - The running development API container still runs the previous image until it is rebuilt.
 
+### 6. HTTP request limits (2026-12-13, in the working tree, not committed)
+
+The spec asks for "API rate limiting, request size limits" without details. Choices made are marked "Chosen".
+
+**Body size** (`app/limits.py`, `BodySizeLimit`, a pure ASGI middleware):
+- **Coverage:** every route.
+- **Limit:** `MAX_REQUEST_BODY_BYTES` (default 65,536; chosen: the largest legitimate body is a transaction or a disposition note of at most 500 characters).
+- **Response:** 413 `REQUEST_TOO_LARGE`, before routing, authentication, the rate limiter or any database access; the connection is closed.
+- **Reading:**
+  - A declared `Content-Length` over the limit is refused without reading the body.
+  - A chunked or streamed body is read only until it passes the limit (at most the limit plus the read that crossed it).
+  - Accepted bodies, at most the limit, are replayed to the application, so memory per request is bounded.
+
+**Rate** (`RateLimiter`):
+- **Keying:** per authenticated merchant.
+- **Window:** fixed windows of `RATE_LIMIT_WINDOW_SECONDS`, at most `RATE_LIMIT_REQUESTS` per window (defaults 60 s and 1,200, which is 20 requests/s on average; chosen); `0` turns it off.
+- **Response:** 429 `RATE_LIMITED` with `Retry-After`, the seconds until the window ends.
+- **Coverage:** every route that authenticates through `principal_for` / `merchant_for`, which is every `/v1` route except `/v1/whoami` (21 routes). Not limited: `/health/*`, `/auth/*` and `/v1/whoami`.
+- **Counting** (chosen: PostgreSQL, so the default Compose stack stays `db` + `api` and every process shares one count):
+  - The `api_rate_limits` table (migration 013) gets one atomic `INSERT … ON CONFLICT DO UPDATE … RETURNING` per limited request.
+  - Finished windows are deleted when a merchant's next window starts.
+  - A request counts after authentication and before payload validation, so malformed and replayed requests count. Rejected requests count until the window ends.
+- **Counter unavailable:** 503, the same as any database failure on those routes. If the table is missing while the limit is on, the API refuses to start.
+- **Metric:** `risklens_http_limited_total{reason}`.
+- **Unchanged:** authentication, merchant isolation, idempotency (a 429'd submission retried after the window is processed once, then replays) and connection pooling.
+
+**Related changes:**
+- **`scripts/reliability_check.sh`** now sets `RATE_LIMIT_REQUESTS=0` for its isolated API, because it drives up to 80 requests/s through two merchants on purpose.
+- **`tests/test_validation.py`** has no database, so it runs with the rate limit off.
+- **Two fault-injection tests in `tests/test_api.py`** target the transaction's connection by borrow order, so they also run with the rate limit off.
+- **`.env.example`** lists the three settings.
+
+**Tests: `tests/test_limits.py`, 13 tests** (1,024-byte limit, 5 requests per 10 s, fixed clock):
+- **Body size:**
+  - a body of exactly 1,024 bytes gets 201; 1,025 bytes gets 413 with no transaction, audit or outbox row and no rate-limit count;
+  - a streamed oversized body (no `Content-Length`) gets 413 with no writes, and a streamed body within the limit gets 201;
+  - the middleware alone stops at 1,280 bytes of an endless stream, and a declared `Content-Length` over the limit gets 413 without the body being read;
+  - real uvicorn on a socket answers an unfinished chunked body (1,280 bytes, no final chunk) with 413 without waiting for the rest.
+- **Rate:**
+  - 12 concurrent requests from one merchant: exactly 5 × 200 and 7 × 429, all with `Retry-After: 10`, and a count of 12;
+  - `Retry-After: 7` at 3.4 s into a window;
+  - merchant B gets 200 while A is limited;
+  - A recovers in the next window, and the old window is deleted;
+  - a 429'd transaction writes nothing, then after the window gives 201 followed by a 200 replay;
+  - two app instances share one count;
+  - 401s are not counted;
+  - `0` disables the limit and writes no counter;
+  - counter unavailable gives 503 with no writes.
+- **Stability:** 5 consecutive runs, all 13 passed. An earlier version of the real-server test hit a broken pipe in its own client (it kept sending after the 413); the client now sends the whole partial body in one write.
+
+**Verification** (`risklens_test`, fake provider; the full suite also used Kafka and Redis database 15):
+- `ruff check .`: clean.
+- The affected API, model, dashboard, auth, validation and metrics tests plus `test_limits.py`: 94 passed.
+- **Full backend suite: 301 passed, 1 skipped** (the disabled paid live test) in 57.7 s.
+- Example responses with the default limits: 1,200 requests got 200 and the next got 429 with `Retry-After: 30`; a 65,537-byte body got 413 (docs/API.md).
+- The development database and the live ledger were not touched.
+
+**Not done:**
+- Migration 013 is not applied to the development database, and the running development API still runs the previous image. Apply 013 (`python -m app.database`) before starting the new image.
+- No per-IP or unauthenticated-request limiting: `/auth/*` and 401 floods need a reverse proxy.
+- Fixed windows allow short bursts of up to 2 × the limit at a window boundary.
+- Each limited request adds one database write.
+- No load test of the limiter.
+- Queue backpressure and bounded worker concurrency are next.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -193,7 +258,7 @@ How to read the table:
 
 - **Phase 7 specification items not done:**
   - PostgreSQL connection pooling: done for the API (section 5); not configurable, no connection check on borrow, not load-tested;
-  - bounded API concurrency, rate limits, request size limits and backpressure;
+  - request size limits and per-merchant API rate limits: done (section 6); bounded worker concurrency and queue backpressure: not done;
   - sustained or long load at higher rates, with published dispatch lateness;
   - backup/restore verification;
   - container image scanning;

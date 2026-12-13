@@ -12,6 +12,9 @@ def client():
         database_url="postgresql://unused/unused",
         merchant_api_keys={"validation-merchant": "validation-only-key-at-least-24"},
         _env_file=None,
+        # No database here. The per-merchant rate limit counts in PostgreSQL before payload validation (so
+        # malformed requests count too); it is off for this database-free client and covered in test_limits.py.
+        rate_limit_requests=0,
     )
     # These requests fail before persistence; lifespan/database tests live in test_api.py.
     return TestClient(create_app(settings))

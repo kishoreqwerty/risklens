@@ -39,6 +39,8 @@ HTTP_REQUESTS = Counter("risklens_http_requests_total", "API requests by route t
                         ["method", "route", "status_class"])
 HTTP_DURATION = Histogram("risklens_http_request_duration_seconds", "API request latency by route template",
                           ["method", "route"], buckets=LATENCY_BUCKETS)
+# Requests refused by the HTTP limits (Phase 7): reason is body_too_large (413) or rate_limited (429).
+HTTP_LIMITED = Counter("risklens_http_limited_total", "API requests refused by a size or rate limit", ["reason"])
 DECISIONS = Counter("risklens_decisions_total", "New decisions (idempotent replays excluded)",
                     ["decision", "model_status", "fallback_reason"])
 SHADOW_FEATURES = Counter("risklens_shadow_features_total", "Shadow feature-source results (never used to decide)",

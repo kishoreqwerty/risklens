@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     # connection, then gets 503.
     db_pool_max_size: int = Field(default=5, ge=1, le=100)
     db_pool_timeout_seconds: float = Field(default=2.0, gt=0, le=60)
+    # HTTP limits (Phase 7). Bodies larger than this get 413 before any processing (all routes).
+    max_request_body_bytes: int = Field(default=65536, ge=1024, le=10 * 1024 * 1024)
+    # Per authenticated merchant, across every API process: at most this many requests per fixed window
+    # on the merchant-authenticated /v1 routes, then 429 with Retry-After. 0 disables the limit.
+    rate_limit_requests: int = Field(default=1200, ge=0, le=1_000_000)
+    rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     # Model scoring. No bundle path means rule-only decisions (status "unavailable").
     model_bundle_path: Path | None = None
     # true: refuse to start if the configured bundle fails validation.

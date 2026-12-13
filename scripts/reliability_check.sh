@@ -69,8 +69,10 @@ print(int(100 * used / total))")
   fi
 }
 
+# RATE_LIMIT_REQUESTS=0: this check drives up to RATE requests/s through two merchants on purpose, so the
+# per-merchant API rate limit (default 1,200 per 60 s) is switched off for its isolated API.
 COMMON="--network $NET -e DATABASE_URL=$DBURL -e MERCHANT_API_KEYS=$KEYS -e KAFKA_BOOTSTRAP_SERVERS=$P-kafka:9092 \
-  -e REDIS_URL=redis://$P-redis:6379/0 -e KAFKA_TOPIC_PARTITIONS=6 -e LANGSMITH_TRACING=false"
+  -e REDIS_URL=redis://$P-redis:6379/0 -e KAFKA_TOPIC_PARTITIONS=6 -e LANGSMITH_TRACING=false -e RATE_LIMIT_REQUESTS=0"
 service() {  # name, then the command
   name=$1; shift
   docker run -d --name "$P-$name" $COMMON --memory 384m --restart unless-stopped risklens-api "$@" >/dev/null

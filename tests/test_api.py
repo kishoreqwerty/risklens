@@ -155,6 +155,9 @@ def test_unique_violation_recovers_only_after_rollback(
     # Deterministically simulate losing the race: the committed row is not yet visible to
     # the first lookup, and the insert then trips the external_id unique constraint.
     settings, client, merchants, _ = environment
+    # The fault targets the transaction's own connection by borrow order; the rate limiter's borrow would come
+    # first, so it is switched off for this app (rate limiting is covered in tests/test_limits.py).
+    client.app.state.rate_limiter.limit = 0
     first = client.post("/v1/transactions", json=payload, headers=headers(environment))
     assert first.status_code == 201
     steps = []
@@ -239,6 +242,7 @@ def test_failed_request_is_rolled_back_before_its_pooled_connection_is_reused(
     # transaction holding uncommitted rows. Leaving the request's connection block must roll it back,
     # so the connection goes back to the pool idle and the next borrower sees none of those rows.
     settings, client, merchants, _ = environment
+    client.app.state.rate_limiter.limit = 0  # by borrow order, as above; rate limiting: tests/test_limits.py
     pool = client.app.state.db_pool
     failed_on = []
 

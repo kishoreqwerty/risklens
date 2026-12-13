@@ -38,7 +38,7 @@ Headers include `X-API-Key` and `Idempotency-Key`.
 }
 ```
 
-2500 USD minor units represents $25.00. First submission returns 201. A matching retry returns 200 with `Idempotency-Replayed: true`. Changed payload or duplicate external ID under a new key returns 409. Invalid credentials return 401; malformed data returns 422; database availability failures return 503. Retry a 503 with the same payload and key.
+2500 USD minor units represents $25.00. First submission returns 201. A matching retry returns 200 with `Idempotency-Replayed: true`. Changed payload or duplicate external ID under a new key returns 409. Invalid credentials return 401; malformed data returns 422; database availability failures return 503. Retry a 503 with the same payload and key. A body over the size limit returns 413, and a merchant over its rate limit gets 429 with `Retry-After` (see "Request limits"); neither writes anything.
 
 The response contains transaction_id, external_id, decision, action_mode, reason_codes, rules_version, rules_digest, created_at, and model_assessment. All actions are simulated. The first eight fields keep their Phase 1 meanings.
 
@@ -260,6 +260,38 @@ A closed case accepts no further actions. Closure and the fraud label are indepe
 - A disallowed transition returns 409 `{"code": "TRANSITION_NOT_ALLOWED", "message"}`. Another merchant's case returns 404.
 - **Atomic.** The case update, an audit record (`case.disposition_changed`) and an outbox event are written in one transaction. Requires an analyst session with role `analyst` (merchant keys get 403 since Phase 7). `disposition_by` is `analyst:<email>` for label changes; the audit actor and the feedback event's `actor` are `{type: "analyst", merchant_id, role, issuer, subject, email, individual_identity: email}`. Changes made before Phase 7 keep `merchant:<merchant_id>` and `{type: "merchant_api_key", …, individual_identity: null}`.
 - Returns the updated case.
+
+## Request limits (Phase 7)
+
+**Body size: every route.** A request body larger than `MAX_REQUEST_BODY_BYTES` (default 65,536) gets 413. That happens before routing, authentication, the rate limit or any database access, so nothing is written.
+- A declared `Content-Length` over the limit is refused without reading the body.
+- A chunked or streamed body is read only until it passes the limit. The server does not wait for the rest of the stream.
+- The response closes the connection.
+
+```http
+HTTP/1.1 413 Request Entity Too Large
+content-type: application/json
+connection: close
+
+{"detail": {"code": "REQUEST_TOO_LARGE", "message": "Request body exceeds 65536 bytes", "max_bytes": 65536}}
+```
+
+**Rate: per authenticated merchant.** On every `/v1` route except `/v1/whoami`, a merchant gets at most `RATE_LIMIT_REQUESTS` requests (default 1,200) per fixed window of `RATE_LIMIT_WINDOW_SECONDS` (default 60). Further requests in that window get 429 with `Retry-After`: the whole seconds until the window ends.
+- **One merchant, one budget.** The limit is shared by the merchant's API key and all its signed-in analysts, across every API process.
+- **Other merchants are unaffected.**
+- **What counts:** a request counts after authentication succeeds and before payload validation. Malformed and replayed requests count; unauthenticated (401) requests do not.
+- **Rejected requests still count.** A client that ignores `Retry-After` stays limited until the window ends.
+- **A 429 does nothing else:** no decision, case change or job is created. Retry the same request with the same `Idempotency-Key` after `Retry-After`: a first submission is processed normally, and a repeat replays as before.
+
+```http
+HTTP/1.1 429 Too Many Requests
+retry-after: 30
+content-type: application/json
+
+{"detail": {"code": "RATE_LIMITED", "message": "More than 1200 requests in 60 s for this merchant", "limit": 1200, "window_seconds": 60, "retry_after_seconds": 30}}
+```
+
+The limits do not apply to `/health/*`, `/auth/*` (no merchant yet) or `/v1/whoami` (an analyst may not have chosen a merchant). If the rate counter cannot be updated, a limited route returns 503, like any other database failure on these routes.
 
 ## GET /health/live and /health/ready
 
