@@ -22,8 +22,10 @@ set -u
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
 MAX_LOAD="${MAX_LOAD:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}"; MAX_MEM_PCT="${MAX_MEM_PCT:-85}"
-docker image inspect risklens-api >/dev/null 2>&1 || { echo "Build the API image first: docker compose build api" >&2; exit 2; }
-docker image inspect risklens-postgres:16-pgvector >/dev/null 2>&1 || { echo "Build the database image first: docker compose build db" >&2; exit 2; }
+# Images (override to drill freshly built ones, e.g. the risklens-scan/* tags from scripts/image_scan.sh).
+API_IMAGE="${DRILL_API_IMAGE:-risklens-api}"; PG_IMAGE="${DRILL_PG_IMAGE:-risklens-postgres:16-pgvector}"
+docker image inspect "$API_IMAGE" >/dev/null 2>&1 || { echo "Build the API image first: docker compose build api" >&2; exit 2; }
+docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || { echo "Build the database image first: docker compose build db" >&2; exit 2; }
 
 SUFFIX=$(python3 -c "import secrets; print(secrets.token_hex(4))")
 P="risklens-drill-$SUFFIX"; NET="$P-net"
@@ -63,7 +65,7 @@ print(int(100 * used / total))")
 driver() {  # subcommand, then extra docker env flags
   cmd=$1; shift
   docker run --rm --network "$NET" -e MERCHANT_API_KEYS="$KEYS" -e INVESTIGATION_PROVIDER=fake -e LANGSMITH_TRACING=false \
-    -e PYTHONDONTWRITEBYTECODE=1 "$@" -v "$REPO":/app:ro -v "$OUT":/out risklens-api \
+    -e PYTHONDONTWRITEBYTECODE=1 "$@" -v "$REPO":/app:ro -v "$OUT":/out "$API_IMAGE" \
     python -m scripts.recovery_drill "$cmd" --out /out
 }
 user_relations() {  # container, database -> number of tables/views/sequences outside system schemas
@@ -98,10 +100,10 @@ guard setup
 docker network create "$NET" >/dev/null || exit 1
 for c in src dst; do
   docker run -d --name "$P-$c" --network "$NET" --memory 512m -e POSTGRES_USER=risklens -e POSTGRES_PASSWORD="$PGPASS" \
-    -e POSTGRES_DB=risklens risklens-postgres:16-pgvector >/dev/null || exit 1
+    -e POSTGRES_DB=risklens "$PG_IMAGE" >/dev/null || exit 1
 done
 wait_pg "$P-src"; wait_pg "$P-dst"
-log "source and destination servers ready (PostgreSQL $(docker exec "$P-src" psql -U risklens -At -c 'SHOW server_version'))"
+log "source and destination servers ready ($PG_IMAGE, API $API_IMAGE; PostgreSQL $(docker exec "$P-src" psql -U risklens -At -c 'SHOW server_version'))"
 
 # ---- 1. Seed the source and record expected values -----------------------------------------------------------
 driver seed-app -e DATABASE_URL="$SRC_URL" > "$OUT/seed-app.log" 2>&1 || { tail -20 "$OUT/seed-app.log"; log "seed failed"; exit 1; }
@@ -144,7 +146,7 @@ else log "CHECK FAILED: table fingerprints differ"; diff "$OUT/fingerprint-sourc
 
 # ---- 4. API on the restored database --------------------------------------------------------------------------
 docker run -d --name "$P-api" --network "$NET" --memory 384m -e DATABASE_URL="$DST_URL" -e MERCHANT_API_KEYS="$KEYS" \
-  -e LANGSMITH_TRACING=false -e PYTHONDONTWRITEBYTECODE=1 -v "$REPO":/app:ro risklens-api \
+  -e LANGSMITH_TRACING=false -e PYTHONDONTWRITEBYTECODE=1 -v "$REPO":/app:ro "$API_IMAGE" \
   uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 >/dev/null || exit 1
 t4=$(now)
 for i in $(seq 1 60); do

@@ -343,6 +343,95 @@ This is the backup/restore part of spec item 4 ("…backup/restore verification"
 - Dumps are not encrypted by the tooling; keep them in a private location.
 - The drill verifies a restore into a fresh server's database; repointing the running Compose services at a restored database is documented but was not exercised against the development stack.
 
+### 9. Container image scanning (2026-12-13, in the working tree, not committed)
+
+**Images scanned:** RiskLens builds two images, each built and scanned once.
+- **app** (`Dockerfile`): shared by `api`, `trainer`, `publisher`, `case-consumer`, `feature-worker`, `investigation-worker`, `live-investigation-test` and `live-evaluation`.
+- **db** (`db/Dockerfile`): used by `db`.
+- **Not scanned:** third-party images (Kafka, Redis, Dex, Prometheus, Grafana, Jaeger), which are pulled, not built.
+
+**What was added:**
+- **`scripts/image_scan.sh`:** builds under isolated `risklens-scan/*` tags with `--pull` and never pushes. Trivy runs from its official image, pinned by version and digest. One JSON scan per image, plus a table rendered from it.
+- **`scripts/image_scan_policy.py`:** the policy (chosen, as the spec names none): fail on fixable HIGH/CRITICAL with exit 2; report unfixed HIGH/CRITICAL separately; build, scanner and database errors exit 1.
+- **CI job `image-scan`:** writes the job summary and uploads the report even on failure (`actions/upload-artifact` pinned to commit `cf430e03…`, v7.0.2).
+- **`tests/test_image_scan_policy.py`:** 6 tests.
+- **Optional image overrides for the recovery drill.**
+- The `dependency-audit` job (pip-audit, npm audit) is unchanged.
+
+**Scanner:** Trivy 0.77.0 (released 2026-12-01), image `aquasec/trivy:0.77.0@sha256:6c905f47039c…`; vulnerability DB schema v2, updated 2026-12-13 01:11 UTC. **Scan date:** 2026-12-13 03:25–03:31 UTC, on an arm64 Docker Desktop host. The CI runner is amd64; package sets match, but results there may differ slightly.
+
+| Image | Baseline: fixable / unfixed HIGH+CRITICAL | After the package updates | After rebuilding gosu (final) |
+|---|---|---|---|
+| app (Debian 13.8, Python 3.12.16) | 9 / 47 | **0** / 47 | **0** / 47 (all HIGH; 11 distinct CVEs) |
+| db (Debian 12.15, PostgreSQL 16.16, pgvector 0.8.7) | 46 / 84 | 26 / 84 | **0** / 84 (81 HIGH, 3 CRITICAL; 33 distinct CVEs) |
+
+**Final scan (2026-12-13 03:48 UTC, arm64):** `./scripts/image_scan.sh` built and scanned both images and **exited 0** (policy result `pass`).
+**amd64 (CI's architecture), built locally under emulation:** `risklens-scan/app:amd64` and `risklens-scan/db:amd64` scanned with the same policy, **0 fixable / 47 and 0 fixable / 84, exit 0**. The images are amd64, and the scan confirmed `stdlib v1.27.5` in `gosu`. The amd64 app image runs Python 3.12.16 with the patched glibc and OpenSSL, and its key imports work. Neither the CI job itself nor the backend suite inside the amd64 app image has run on a real amd64 host yet: that awaits the first CI run.
+
+A rebuild with freshly pulled base images gave the same baseline: upstream had not yet shipped the fixed packages.
+
+**Fixed with narrow `apt-get install --only-upgrade` lines** (Debian security updates for the named packages only; each Dockerfile comment lists the CVEs):
+- **app:**
+  - glibc `2.41-12+deb13u5` → `deb13u6` (CVE-2026-136270);
+  - OpenSSL `3.5.9-1~deb13u1` → `3.5.10-1~deb13u1` (`libssl3t64`, `openssl`, `openssl-provider-legacy`; CVE-2026-107494, CVE-2026-124709);
+  - `libzstd1` → `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851).
+- **db:**
+  - util-linux family `2.38.1-5+deb12u3` → `deb12u4` (CVE-2026-53613);
+  - glibc `2.36-9+deb12u14` → `deb12u15` (CVE-2026-136270);
+  - PAM `1.5.2-6+deb12u2` → `deb12u3` (CVE-2025-6020);
+  - zstd → `1.5.4+dfsg2-5+deb12u1` (CVE-2026-124851);
+  - zlib → `1:1.2.13.dfsg-1+deb12u1` (CVE-2026-85091).
+
+**gosu rebuilt from source (db image).**
+- **Why:** the stock `postgres:16-bookworm` ships the official gosu **1.20** (`1.20 (go1.24.6 on linux/arm64; gc)`), which is also the latest official release (2026-10-25). An official binary therefore cannot clear the 26 Go standard-library findings, which are fixed in Go 1.24.11–1.27.3; the tightest is CVE-2026-111943, fixed in 1.26.10 and 1.27.3.
+- **How:** `db/Dockerfile` now has a build stage that compiles the same upstream source:
+  - **source:** tag 1.20 = commit `29b939aa5bd4dc588af765b8248f6e39150d2565`, GitHub tarball SHA-256 `2b70da8a5480…` (identical across two downloads);
+  - **dependencies:** `moby/sys/user` v0.4.1 and `golang.org/x/sys` v0.1.0, checked by `go mod verify` against `go.sum`;
+  - **toolchain:** Go **1.27.5**, the newest supported release, from `golang:1.27.5-bookworm@sha256:d4287285…` (multi-architecture digest), with `GOTOOLCHAIN=local`, `-mod=readonly` and upstream's flags (`CGO_ENABLED=0 -trimpath -ldflags '-d -w'`).
+- **The binary:** static ("not a dynamic executable"); build info `go1.27.5`; `gosu --version` gives `1.20 (go1.27.5 on linux/arm64; gc)` (amd64: `… on linux/amd64`); arm64 SHA-256 `2d4e44c2…`.
+  - The main module shows `(devel)`: upstream embeds `v1.20.0` with a fake-git shim; `--version` is unaffected.
+  - Go 1.27 applies `go 1.20` compatibility settings (`DefaultGODEBUG`) because upstream's `go.mod` says `go 1.20`, as upstream's own build does. These are runtime defaults gosu does not use; the security fixes are compiled in.
+- **Final image:** only the binary is copied, over the stock path, and the compiler is not in it.
+  - `docker-entrypoint.sh` is byte-identical to the stock image's (`48647812…`), including `exec gosu postgres`.
+  - Image config is unchanged: entrypoint `docker-entrypoint.sh`, command `postgres`, no `USER`.
+  - PostgreSQL 16.16 and pgvector 0.8.7 are unchanged.
+- **Trivy:** `usr/local/bin/gosu` now lists `stdlib v1.27.5` with 0 vulnerabilities.
+- **Startup checks on disposable volumes** (`scripts/db_image_check.sh`, new): 12 of 12 passed on arm64, and 12 of 12 on amd64 under emulation (with an amd64 build of the committed previous `db/Dockerfile` as the "previous image").
+  - **Fresh initialization:** the stock entrypoint ran initdb; pgvector 0.8.7.
+  - **Data created by the previous image:** 5,000 rows with an identical ordered checksum; collation version 2.36 stored and actual; `amcheck` consistent; no collation warning.
+  - **Privilege drop:** PID 1 and all 6 PostgreSQL processes run as uid 999 (`postgres`).
+  - **Shutdown:** exit 0 with "database system is shut down", then a restart without crash recovery.
+  - Containers and volumes were removed (0 left).
+- **Recovery drill on the replacement db image** (with the new app image): passed. Restore in 0.18 s, non-empty destination refused, truncated dump failed cleanly, 14 identical fingerprints, 26 application checks over HTTP and 17 ledger checks.
+- **Housekeeping:** the amd64 build left the local `python:3.12-slim` tag missing, so it was pulled again; `python:3.12-slim`, `postgres:16-bookworm` and `golang:1.27.5-bookworm` are back to arm64. The development containers and volumes were not touched.
+
+**Checks of the updated images:**
+- **Backend suite inside the new app image:** 307 passed, 1 skipped (the paid live test).
+- **Recovery drill on both new images:** passed (restore, 14 identical fingerprints, 26 application checks over HTTP, 17 ledger checks).
+- **Upgrade check:** a volume initialized by the current db image started under the new one. Stored and actual collation version 2.36, no warnings, a 2,000-row text index consistent under `amcheck`, pgvector 0.8.7.
+- **Failure policy** (verified before the gosu rebuild, while qualifying findings were present):
+  - the full scan exited **2**; after the rebuild, scanning the stock `postgres:16-bookworm` (original gosu) still exits **2** (46 fixable: the 26 gosu findings plus the 20 Debian package findings our Dockerfile upgrades), so the failure path is re-confirmed;
+  - scanning only the app image exits **0**;
+  - a missing image exits **1** (scanner error);
+  - an unreachable vulnerability-DB repository with an empty cache exits **1** ("failed to download vulnerability DB");
+  - a `summary.md` saying ERROR or FAIL is written in each failing case;
+  - `test_image_scan_policy.py`: 6 passed (fixable gives 2, unfixed-only gives 0, missing or invalid report gives 1, duplicates across targets counted once, older reports without `Status`).
+- `ruff check .`: clean.
+
+**Remaining findings:**
+- **Fixable but not fixed: none.** Both images pass the policy. Resolved by the gosu rebuild above (formerly: 26 Go standard-library CVEs, 25 HIGH and 1 CRITICAL CVE-2025-68121, in `usr/local/bin/gosu` built with Go 1.24.6).
+- **Unfixed, reported:**
+  - **app:** 47 HIGH, mostly util-linux family packages and `libsqlite3-0`, status `affected` (no Debian fix yet).
+  - **db:** 84, including CRITICAL CVE-2025-7458 (`libsqlite3-0`, affected), CVE-2026-6653 (`libxml2`, fix deferred) and CVE-2023-45853 (`zlib1g`, will not fix by Debian). Most of the rest are in Kerberos libraries (14 CVEs × 4 packages) and `libxml2`.
+- No exclusions or ignore file are used.
+
+**Not done:**
+- The CI job has not run on GitHub yet. It was verified locally with the same script, on arm64 natively and on amd64 under emulation.
+- The rebuilt gosu now has to be refreshed by us when Go or gosu publish fixes (docs/OPERATIONS.md, "Refreshing gosu"); the scan reports it when needed.
+- Third-party images are not scanned.
+- Base images are referenced by tag, not digest, so results can change when upstream republishes.
+- The development stack still runs the previous images until it is rebuilt.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -359,7 +448,7 @@ This is the backup/restore part of spec item 4 ("…backup/restore verification"
   - request size limits and per-merchant API rate limits: done (section 6); investigation job backpressure: done (section 7); worker concurrency is bounded by the existing `INVESTIGATION_WORKER_CONCURRENCY`;
   - sustained or long load at higher rates, with published dispatch lateness;
   - backup/restore verification: done as a repeatable drill (section 8); no point-in-time recovery or scheduled backups;
-  - container image scanning;
+  - container image scanning: done (section 9); both images pass (0 fixable HIGH/CRITICAL); unfixed findings reported;
   - a model promotion/rollback procedure;
   - a final runbook, limitations section and demo script.
 - **Analyst sign-in:**

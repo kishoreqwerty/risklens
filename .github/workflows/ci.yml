@@ -91,3 +91,31 @@ jobs:
           node-version: '24'
       - run: npm audit --audit-level=high
         working-directory: dashboard
+  image-scan:
+    # Container image vulnerability scan (docs/OPERATIONS.md, "Container image scanning"). Builds the two images
+    # RiskLens builds, each once, under isolated tags (never pushed): app (Dockerfile; used by api, trainer,
+    # publisher, case-consumer, feature-worker, investigation-worker, live-investigation-test, live-evaluation)
+    # and db (db/Dockerfile). Trivy runs from its official image, pinned by version and digest in the script.
+    # Fails on fixable HIGH/CRITICAL findings (exit 2) and on any build, scanner or vulnerability-DB error (exit 1);
+    # unfixed HIGH/CRITICAL findings are reported, not failed. The report is uploaded even when the scan fails.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and scan images
+        env:
+          SCAN_TAG: ci-${{ github.sha }}
+          SCAN_OUT: image-scan-report
+        run: ./scripts/image_scan.sh
+      - name: Scan summary
+        if: always()
+        run: |
+          if [ -f image-scan-report/summary.md ]; then cat image-scan-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else echo "No scan summary was written (build or scanner error); see the previous step's log." >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload scan report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-scan-report
+          path: image-scan-report/
+          if-no-files-found: warn
+          retention-days: 30

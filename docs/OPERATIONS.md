@@ -396,6 +396,66 @@ docker compose exec -T db pg_restore -U risklens -d risklens_restored --exit-on-
    If the amount cannot be established, lower `INVESTIGATION_LIVE_TOKEN_BUDGET` to the restored charged total until it can. Never raise the cap to compensate.
 6. Only then re-enable paid workers, and re-freeze any live comparison manifest.
 
+## Container image scanning (Phase 7)
+
+RiskLens builds two images, and CI scans each once:
+
+| Image | Built from | Used by (Compose services) |
+| --- | --- | --- |
+| app | `Dockerfile` (python:3.12-slim, Debian 13) | `api`, `trainer`, `publisher`, `case-consumer`, `feature-worker`, `investigation-worker`, `live-investigation-test`, `live-evaluation` |
+| db | `db/Dockerfile` (postgres:16-bookworm + pgvector, with gosu rebuilt from source; Debian 12) | `db` |
+
+Third-party images used unchanged (Kafka, Redis, Dex, Prometheus, Grafana, Jaeger) are not built by RiskLens and are not scanned here.
+
+**Run locally** (no registry push; reports in `artifacts/image-scan/<timestamp>/`, which is git-ignored):
+
+```sh
+./scripts/image_scan.sh                                       # build with --pull and scan both images; ~1 min warm
+SCAN_ONLY="app=risklens-scan/app:local" ./scripts/image_scan.sh   # rescan an existing image without building
+```
+
+- **Tags:** images are built as `risklens-scan/app:<SCAN_TAG>` and `risklens-scan/db:<SCAN_TAG>` (default `local`), never the tags the development stack runs. `--pull` fetches the current base images, as a fresh CI runner does. It refreshes the local base tags, but not running containers.
+- **Scanner:** Trivy **0.77.0**, run from `aquasec/trivy:0.77.0@sha256:6c905f47…` (version and digest pinned in the script). The vulnerability database is cached in the Docker volume `risklens-trivy-cache`; remove it with `docker volume rm risklens-trivy-cache`.
+- **Reports:** for each image, `<image>.json` (Trivy JSON), `<image>.txt` (Trivy's table, rendered from the same JSON) and `summary.md` / `summary.json` (the policy result, with fixable and unfixed findings listed separately).
+
+**Policy (CI job `image-scan`; chosen, as the spec names no scanner or severity policy):**
+- **Fail (exit 2):** any HIGH or CRITICAL vulnerability with a fix available (Trivy status `fixed`), in OS or language packages.
+- **Report only:** HIGH or CRITICAL findings without a fix (`affected`, `fix_deferred`, `will_not_fix`) are listed under "Unfixed (reported)" and do not fail.
+- **Error (exit 1):** a failed build, a failed vulnerability-database download, a scanner error, or a missing or unreadable report. A scanner problem can never pass as "no findings".
+- **Report upload:** CI writes `summary.md` to the job summary and uploads the whole report directory as the `image-scan-report` artifact (`actions/upload-artifact`, pinned to commit `cf430e03…`, v7.0.2), even when the scan fails.
+- **No exclusions:** there is no ignore file. If one is ever needed, scope it to the CVE and the path, give it an expiry and a reason, and record it in docs/STATUS.md.
+
+**When the scan fails:**
+1. Open `summary.md`. Each fixable finding names the image, package, installed version and fixed version.
+2. **Debian packages:** add the package to the `apt-get install --only-upgrade` line of that image's Dockerfile. It installs only the named packages' security updates and is a no-op once the base image includes them; remove entries then.
+3. **Python packages:** update `requirements.in` / the lock files (`pip-audit` in `dependency-audit` covers the same).
+4. Rebuild, rerun `./scripts/image_scan.sh`, and run the backend suite inside the new image.
+
+**gosu in the db image.** The stock postgres image's `/usr/local/bin/gosu` is the official gosu 1.20 release, built with Go 1.24.6. It carried 26 HIGH/CRITICAL Go standard-library CVEs, and no newer official release exists. `db/Dockerfile` therefore compiles the **same upstream gosu 1.20 source** in a separate build stage and copies only the binary over the stock one, at the same path:
+- **Source:** commit `29b939aa5bd4dc588af765b8248f6e39150d2565`, tarball SHA-256 `2b70da8a…`. Dependencies are verified by `go.sum` and the Go checksum database (`go mod verify`).
+- **Toolchain:** Go **1.27.5** (`golang:1.27.5-bookworm`, pinned by digest), with `GOTOOLCHAIN=local` and `-mod=readonly`.
+- **Flags:** upstream's: `CGO_ENABLED=0 -trimpath -ldflags '-d -w'`, giving a static binary.
+- **Build checks:** the Go version in the binary and `gosu --version` (`1.20 (go1.27.5 …)`); the final stage then runs `gosu nobody true`.
+- **Unchanged:** the stock `docker-entrypoint.sh` (byte-identical) and its `exec gosu postgres` privilege drop, PostgreSQL 16.16 and pgvector 0.8.7. The compiler is not in the final image.
+
+**Refreshing gosu** (when a scan reports Go standard-library findings in `usr/local/bin/gosu` again, or a new gosu release appears):
+1. **Check for a new official release:** `curl -fsS https://api.github.com/repos/tianon/gosu/releases/latest`. If the postgres image already ships it with a patched Go (`docker run --rm postgres:16-bookworm gosu --version`), delete the build stage and the `COPY` line and use the stock binary.
+2. **New Go patch:**
+   - Pick the newest supported Go release whose version is at or above every `fixed` version in the findings (`curl -fsS 'https://go.dev/dl/?mode=json'`).
+   - `docker pull golang:<v>-bookworm` and read its digest with `docker image inspect golang:<v>-bookworm --format '{{index .RepoDigests 0}}'`.
+   - Update the `FROM … AS gosu-build` line and the two `go1.27.5` checks in `db/Dockerfile`.
+3. **New gosu version:**
+   - Resolve the tag's commit: `curl -fsS https://api.github.com/repos/tianon/gosu/git/ref/tags/<v>`.
+   - Download `https://github.com/tianon/gosu/archive/<commit>.tar.gz` twice and confirm both downloads have the same `shasum -a 256`.
+   - Update `GOSU_VERSION`, `GOSU_COMMIT` and `GOSU_SOURCE_SHA256`, and review `go.mod` for dependency changes.
+4. **Verify:**
+   - `./scripts/image_scan.sh` (expect 0 fixable);
+   - `./scripts/db_image_check.sh risklens-scan/db:local`: fresh init, previous-image data, uid 999, clean restart;
+   - `DRILL_PG_IMAGE=risklens-scan/db:local ./scripts/recovery_drill.sh`;
+   - for amd64 (CI's architecture): `docker build --platform linux/amd64 -t risklens-scan/db:amd64 db`, then `SCAN_ONLY="db=risklens-scan/db:amd64" ./scripts/image_scan.sh`.
+
+**Drilling new images:** `DRILL_API_IMAGE=risklens-scan/app:local DRILL_PG_IMAGE=risklens-scan/db:local ./scripts/recovery_drill.sh` restores into, and serves from, the freshly built images.
+
 ## Docker is very slow or services turn unhealthy
 
 Check `docker stats --no-stream`. All Compose projects share one Docker Desktop VM (here 15 CPUs and 8 GB). During Phase 3 verification, unrelated containers in other projects used most of the CPU and memory. Docker commands took minutes, and one PostgreSQL backend was terminated by signal 13, which triggered automatic crash recovery (no data lost; verified by checksums). Stop unrelated projects, or give Docker Desktop more resources, before measuring.
