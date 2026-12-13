@@ -191,6 +191,31 @@ docker compose --profile live-test build live-evaluation
 docker compose --profile live-test run --rm live-evaluation
 ```
 
+**`live_comparison_v2` (frozen 2026-12-13; planned offline, not run).** This is a repeatability check of the same scenario, not a fresh benchmark; plan and numbers are in docs/STATUS.md. The proposed ceiling is 166,548 (at most 100,000 more tokens, or $0.45 at $4.50 per 1M). It is **not** authorized. Until `INVESTIGATION_LIVE_TOKEN_BUDGET` is changed with approval, the runner refuses (`budget cap 85000 != frozen 166548`). How it was frozen (no provider call; the ledger is read in a read-only session):
+
+```sh
+./scripts/live_plan.sh freeze --scenario susp-new-category-high-amount --model gpt-5.4-mini-2026-03-17 \
+  --input-usd-per-mtok 0.75 --output-usd-per-mtok 4.50 --cap 166548 --charged 66548 \
+  --note "..." --pricing-source "..."      # writes evaluation/live_comparison_v2.json (never overwrites v1)
+./scripts/live_plan.sh plan --margin 0.15 --max-additional-usd 0.45  # per-path cap needed, refusals, spend check
+```
+
+Later authorized run, in order. Stop at the first step that does not match:
+
+```sh
+# 1. Read-only ledger check: expect 66,548 charged, 0 reserved, 0 unsettled.
+docker compose run --rm --no-deps -T api sh -c "$LEDGER INVESTIGATION_LIVE_TOKEN_BUDGET=166548 python -m investigation.budget status"
+# 2. Configuration still matches the manifest (code, prompts, tools, checks, corpus, limits).
+./scripts/live_plan.sh check                       # expect "matches_manifest": true
+# 3. With approval only: set INVESTIGATION_LIVE_TOKEN_BUDGET=166548 in .env.openai (prices stay 0.75 / 4.50).
+# 4. Build the runner from this working tree, then run exactly once. The runner re-checks everything
+#    (manifest, cap, ledger at 66,548 / 0) before it creates a provider.
+docker compose --profile live-test build live-evaluation
+docker compose --profile live-test run --rm live-evaluation
+# 5. Afterwards (read-only): charged tokens and any unsettled calls.
+docker compose run --rm --no-deps -T api sh -c "$LEDGER INVESTIGATION_LIVE_TOKEN_BUDGET=166548 python -m investigation.budget status"
+```
+
 The runner refuses before creating any provider unless the run is exactly the frozen one: layer `comparison` only, the frozen scenario, model, prices, versions, hashes, limits and cap, and the live ledger still at the frozen charged total with nothing reserved. The report classifies each run (`completed`, `insufficient_evidence`, `model_output_rejected`, `execution_limit`, `provider_or_infrastructure_failure`, `stopped_by_live_budget_or_ledger`); a pair with a budget/ledger stop or a provider/infrastructure failure is **not comparable** and is excluded from the comparative metrics. Each run's evidence snapshot, result, usage and ledger calls are written to `snapshots/<scenario>__<strategy>.json`, and its diagnostics (action log, tool arguments, rejections, finish reasons, per-call usage) to `diagnostics/`, in the report directory, before the harness cleans up; if an export fails, the run's rows are kept for recovery.
 
 ### Live investigation test (opt-in, paid; two runs in Phase 4, none since)

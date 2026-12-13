@@ -1,0 +1,122 @@
+{
+  "version": "live-comparison-v2",
+  "frozen_at": "2026-12-13T01:16:01.575187+00:00",
+  "scenario": {
+    "id": "susp-new-category-high-amount",
+    "sha256": "736fc157c5d0c47a2fcecfa2a7ff348c0ad7d64b3a1beac7fbc4cded3bcb2d71",
+    "request": {
+      "kind": "investigation"
+    }
+  },
+  "model": "gpt-5.4-mini-2026-03-17",
+  "prices_usd_per_mtok": {
+    "input": 0.75,
+    "output": 4.5
+  },
+  "strategies": {
+    "order": [
+      "baseline",
+      "react"
+    ],
+    "baseline": {
+      "agent_version": "fixed-evidence-baseline-v1",
+      "prompt_version": "baseline-prompt-v1",
+      "tool_schema_version": "tools-v3",
+      "prompt_sha256": "3772d51b4693941da42cf9f1afd05dc7a911030b07617d76365a07460ee78500"
+    },
+    "react": {
+      "agent_version": "react-agent-v3",
+      "prompt_version": "investigation-prompt-v3",
+      "tool_schema_version": "tools-v3",
+      "prompt_sha256": "98ead80eacaed55fdbd8b5f75b64b1d830787210ff7df956527a424febfc0474"
+    }
+  },
+  "tools": {
+    "tool_schema_version": "tools-v3",
+    "tool_schema_sha256": "1966eea2016995af0a713cbe8b0a759163d0ec1686dd27d38cb546d36db4c825"
+  },
+  "result_schema_version": "investigation-result-v2",
+  "retrieval": {
+    "index_id": "hash:feature-hash-v1:384:headings-v1",
+    "corpus": [
+      {
+        "doc_id": "pb-account-takeover",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-card-testing-velocity",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-case-handling",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-high-value-review",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-legitimate-explanations",
+        "version": 1
+      },
+      {
+        "doc_id": "pb-model-score-interpretation",
+        "version": 1
+      }
+    ],
+    "chunks": 21,
+    "chunks_sha256": "0ddf5ebafaf501ee821d978cc4ace93030ebf575b78efd982645a377e397fd08"
+  },
+  "limits": {
+    "investigation_max_rounds": 8,
+    "investigation_question_max_rounds": 5,
+    "investigation_max_repairs": 2,
+    "investigation_provider_max_retries": 2,
+    "investigation_max_tool_calls": 12,
+    "investigation_max_output_tokens_per_call": 1200,
+    "investigation_max_output_tokens": 6000,
+    "investigation_max_input_tokens": 80000,
+    "investigation_max_seconds": 180.0,
+    "investigation_provider_timeout_seconds": 30.0,
+    "investigation_tool_result_max_chars": 8000
+  },
+  "evaluation": {
+    "scenarios_v1.json": "694493fd4acdf726f0901d1444bfdd7e5aaa5b19dadb850cdc72a1945ce8b4bc",
+    "checks.py": "b10c1547fda58bc7f20c2ffda301385fe2c42af9f7e7e2162acc8a8b01384031",
+    "run.py": "8fc3969a60b5f3fe5bcc657e81d3c567b57798e0afbd112960212d6ea929b877",
+    "live_plan.py": "165e77ef489b26c98c8a0b6ca3a94b94ff6bc0656d82303d3368fac2f78c52df"
+  },
+  "checks_version": "checks-v2",
+  "code": {
+    "app/cases.py": "ea6b94e0ac33c056179de73d67461d6ea5dca0fc444fbf337f80ecd1b80df81b",
+    "app/rules.py": "94db91272b610a78bb07520326d53c80d974afcfabb687e4df0fc4e4c2296c32",
+    "config/rules.json": "b4fa1ff4726f8eb414912d3b16513992d9d56e3e7a4cd4cc9f1bac6ec9eb88d4",
+    "evaluation/diagnostics.py": "e854aaafff8ffa4bc9d4c05e67e3f24c1e176913a3a475e6fbd696f586382e2f",
+    "investigation/__init__.py": "c67306eda33a214f0ab583664a0c1101bec7306e534bd9ffd42db1204df82d1f",
+    "investigation/admin.py": "d908d0139a9e230dfd960e5dfdd32570d002c4468f49f4eb8d55a28715a24215",
+    "investigation/agent.py": "b9d4db870a3b63dbbb3dde21f957e23ea94ef6e4ab358d1a0d7bd245f1f192ad",
+    "investigation/budget.py": "930abbe2e9afd9914ea294fec21fa451cfe781ed44f71eef00415e235f7247cb",
+    "investigation/embeddings.py": "eb7e8031fc1f11f8cfd0f0c5e0a520ed3428079bf164aa820c9353ad3dc72166",
+    "investigation/jobs.py": "183d7b242e5b74569cdf334ebd3ac2250b8989e985ff10b6ca05709946afa303",
+    "investigation/money.py": "7ad5c0c5e4ac538e88dcc5096e1b987073da7cd2072f78d2deb262716b299324",
+    "investigation/prompts.py": "d66cef7f71d32358ecc3bea86ca9c5eaeb7babbfa54f48bad221be6f310ec6a0",
+    "investigation/providers.py": "0d885f2d44789f250f55906d4c1a80c51b3d756762d162ade51d8373267b052f",
+    "investigation/rag.py": "74c38f48c6b1f3b04c33f51df604a6b4eb93cf98fd4f1ae37982a61cad1b78f7",
+    "investigation/schemas.py": "c5420c137134ef3a5791ecbab97e16d9d6ae597bfa2864b0adfcfa71cd372cf3",
+    "investigation/settings.py": "b04f57204cee390876d2b9f10282b5fc7c7055f514236310a0c247729a3ea019",
+    "investigation/tools.py": "95403912a05c450c463fd622ab8650fef27ccf5e440edc0c0b3e640ccc66bf06",
+    "investigation/versions.py": "1e89a531ec7be105fac025a3829ec2b7945e7a2235c4d72aeca6d3041fac9fbf",
+    "investigation/worker.py": "e582a013abf659c5efe85c8817548c7291f61e9cb602aec9a912fdb0049772df",
+    "streaming/cases.py": "4ed3a93cf591b69038b9656f65a9ac2be4abde68e19d8e92223f0d1097e639b2"
+  },
+  "budget": {
+    "cap": 166548,
+    "charged_at_freeze": 66548,
+    "reserved_at_freeze": 0
+  },
+  "context": {
+    "note": "Repeatability check, not a fresh quality benchmark: susp-new-category-high-amount was already run live on 2026-12-01 (live_comparison_v1, not comparable) and checks-v2 was written after, and informed by, that result. Same prompts, tools, model, prices, scenario, corpus and limits as v1. Cap 166548 (at most 100000 more tokens, $0.45 at $4.50 per 1M) is proposed, not authorized: the live budget stays 85000 until a separate approval.",
+    "pricing_source": "OpenAI API pricing, Standard tier, gpt-5.4-mini: $0.75 input / $4.50 output per 1M tokens (cached input $0.075); https://developers.openai.com/api/docs/pricing and https://developers.openai.com/api/docs/models/gpt-5.4-mini (default snapshot gpt-5.4-mini-2026-03-17; no long-context surcharge listed; regional endpoints +10%, not used). Verified 2026-12-12 without an inference call.",
+    "git_commit": "3a72c582d14e63f4a0350829e455dc5a7d27533c"
+  }
+}

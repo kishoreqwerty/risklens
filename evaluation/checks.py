@@ -132,7 +132,7 @@ def check_job(scenario: dict, job: dict, snapshot: dict | None, case_before: dic
     # ---- Answer quality (deterministic proxies) ------------------------------------------
     if not body:
         record("answer_present", False, {"reason": job.get("status_reason")}, layer="answers")
-        return {"checks": checks, "outcome": None}
+        return {"checks": checks, "outcome": None, "checks_version": CHECKS_VERSION}
     outcome = body.get("outcome")
     record("outcome_acceptable", outcome in expected["acceptable_outcomes"], {"outcome": outcome}, "answers")
     cited = sorted({e for key in ("observed_signals", "supporting_evidence", "plausible_legitimate_explanations",

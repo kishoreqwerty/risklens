@@ -209,6 +209,158 @@ def test_cumulative_budget_simulation_stops_before_the_cap():
     assert result["charged_after"] == 38_851 + 4_400 and result["peak_need"] <= 85_000
 
 
+def test_budget_simulation_names_the_refused_request():
+    from evaluation.live_plan import simulate
+
+    def call(reserved):
+        return {"outcome": "ok", "reserved_tokens": reserved, "input_tokens": 1000}
+
+    sequence = [("baseline", call(22_000)), ("react", call(10_000)), ("react", call(45_000))]
+    stop = simulate(sequence, cap=85_000, charged=38_851, output_cap=1_200)["stopped_by_budget"]
+    assert (stop["strategy"], stop["request_number"], stop["reservation"]) == ("react", 2, 45_000)
+    assert stop["needed"] == 38_851 + 2_200 + 2_200 + 45_000
+
+
+def test_cap_recommendation_covers_the_named_paths_with_an_explicit_margin():
+    from evaluation.live_plan import COVERED_PATHS, recommend_cap
+
+    needs = {COVERED_PATHS[0]: 107_498, COVERED_PATHS[1]: 121_703, "baseline:nominal + react:one_timeout": 131_482}
+    combined = {name: {"cap_needed": {"estimated": need}} for name, need in needs.items()}
+    prices = {"input": 0.75, "output": 4.5}
+    r = recommend_cap(combined, charged=66_548, margin=0.15, prices=prices, max_additional_usd=0.50)
+    # 66,548 + 1.15 x (121,703 - 66,548) = 129,976.25 -> rounded up to 130,000.
+    assert r["cap"] == 130_000 and r["covered_peak_need"] == 121_703 and r["margin_tokens"] == 8_297
+    assert r["max_additional_cost_usd"] == round(63_452 * 4.5 / 1e6, 4) and r["within_spend_limit"]
+    assert r["largest_cap_within_spend_limit"] == 66_548 + 111_111
+    assert r["paths_not_covered"] == ["baseline:nominal + react:one_timeout"]
+    tight = recommend_cap(combined, charged=66_548, margin=0.15, prices=prices, max_additional_usd=0.20)
+    assert not tight["within_spend_limit"]  # reported, never silently lowered
+
+
+def test_frozen_code_hashes_detect_an_edited_file():
+    from evaluation.live_plan import code_hashes, differences
+
+    frozen = {"code": code_hashes()}
+    assert {"investigation/worker.py", "investigation/budget.py", "investigation/agent.py",
+            "evaluation/diagnostics.py", "config/rules.json"} <= set(frozen["code"])
+    edited = {"code": {**frozen["code"], "investigation/worker.py": "0" * 64}}
+    expected = f"code.investigation/worker.py: frozen {frozen['code']['investigation/worker.py']!r}, now {'0' * 64!r}"
+    assert differences(frozen, edited) == [expected]
+
+
+def test_v2_manifest_pins_code_and_checks_and_keeps_v1_as_recorded():
+    v1 = json.loads((ROOT / "evaluation" / "live_comparison_v1.json").read_text())
+    v2 = json.loads((ROOT / "evaluation" / "live_comparison_v2.json").read_text())
+    assert "code" not in v1 and v1["budget"] == {"cap": 85_000, "charged_at_freeze": 38_851, "reserved_at_freeze": 0}
+    assert v2["version"] == "live-comparison-v2" and v2["checks_version"] == "checks-v2" and v2["code"]
+    assert v2["scenario"] == v1["scenario"] and v2["model"] == v1["model"] and v2["limits"] == v1["limits"]
+    assert v2["prices_usd_per_mtok"] == {"input": 0.75, "output": 4.5}
+    assert v2["budget"] == {"cap": 166_548, "charged_at_freeze": 66_548, "reserved_at_freeze": 0}
+    assert "Repeatability check, not a fresh quality benchmark" in v2["context"]["note"]
+    # Spend bound at the verified prices: (166,548 - 66,548) x $4.50 per 1M tokens.
+    assert (v2["budget"]["cap"] - v2["budget"]["charged_at_freeze"]) * 4.5 / 1e6 <= 0.45
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Set TEST_DATABASE_URL")
+def test_live_runner_loads_the_newest_manifest_and_enforces_it():
+    # verify_live_run is the gate the live runner passes before it creates any provider. A test ledger in
+    # risklens_test is brought to the frozen state (charged, 0 reserved); the live ledger is never touched.
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from evaluation import live_plan, run
+
+    newest = live_plan.latest_manifest()
+    assert newest.name == "live_comparison_v2.json"
+    manifest = json.loads(newest.read_text())
+    url = os.environ["TEST_DATABASE_URL"]
+    scenario = next(s for s in SCENARIOS["scenarios"] if s["id"] == manifest["scenario"]["id"])
+    stack = run.Stack(url)
+    try:
+        ledger = stack.test_ledger(manifest["budget"]["cap"])
+        call_id, _ = ledger.reserve(str(uuid4()), "fake", "fake", manifest["budget"]["charged_at_freeze"])
+        ledger.settle(call_id, "timeout")  # an ambiguous outcome is charged its full reservation
+
+        def live(cap, ledger_id=ledger.ledger_id, model=manifest["model"]):
+            return SimpleNamespace(openai_model=model, openai_input_usd_per_mtok=manifest["prices_usd_per_mtok"]["input"],
+                                   openai_output_usd_per_mtok=manifest["prices_usd_per_mtok"]["output"],
+                                   investigation_live_token_budget=cap, live_ledger_database_url=url,
+                                   live_ledger_id=ledger_id)
+
+        args = SimpleNamespace(manifest=str(newest))
+        accepted = run.verify_live_run(args, live(manifest["budget"]["cap"]), stack, {"comparison"}, [scenario])
+        assert accepted["manifest"] == "live-comparison-v2"
+        assert (accepted["ledger_before"]["charged_tokens"], accepted["ledger_before"]["reserved_tokens"]) == (66_548, 0)
+        for cap in (85_000, 130_000):
+            with pytest.raises(SystemExit) as refused:
+                run.verify_live_run(args, live(cap), stack, {"comparison"}, [scenario])
+            assert f"budget cap {cap} != frozen 166548" in str(refused.value)
+        with pytest.raises(SystemExit) as refused:  # a ledger that moved since the freeze
+            run.verify_live_run(args, live(manifest["budget"]["cap"], ledger_id="never-created"), stack,
+                                {"comparison"}, [scenario])
+        assert "the plan assumed 66548 / 0; re-plan" in str(refused.value)
+    finally:
+        stack.close()
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Set TEST_DATABASE_URL")
+def test_live_cli_defaults_to_the_newest_manifest_and_refuses_before_any_provider(monkeypatch, tmp_path):
+    # The command the live-evaluation service runs (`--provider openai --layers comparison`), with every
+    # opt-in set but the current 85,000 budget. A dummy key and an unreachable base URL guarantee that
+    # nothing could reach a provider even if the gate failed.
+    from evaluation import run
+
+    for name, value in {"RUN_LIVE_EVAL": "1", "OPENAI_LIVE_ENABLED": "true", "INVESTIGATION_LIVE_TOKEN_BUDGET": "85000",
+                        "OPENAI_API_KEY": "test-not-a-key", "OPENAI_BASE_URL": "http://127.0.0.1:9/v1",
+                        "OPENAI_MODEL": "gpt-5.4-mini-2026-03-17", "OPENAI_INPUT_USD_PER_MTOK": "0.75",
+                        "OPENAI_OUTPUT_USD_PER_MTOK": "4.5", "LIVE_LEDGER_DATABASE_URL": os.environ["TEST_DATABASE_URL"],
+                        "LIVE_LEDGER_ID": "never-created", "INVESTIGATION_PROVIDER": "openai"}.items():
+        monkeypatch.setenv(name, value)
+    created = []
+    monkeypatch.setattr("investigation.providers.OpenAIProvider.__init__",
+                        lambda self, *a, **k: created.append(1) or (_ for _ in ()).throw(AssertionError("provider")))
+    with pytest.raises(SystemExit) as refused:
+        run.main(["--provider", "openai", "--layers", "comparison", "--max-live-scenarios", "1", "--out", str(tmp_path)])
+    message = str(refused.value)
+    assert "Live comparison refused (nothing was sent)" in message
+    assert "budget cap 85000 != frozen 166548" in message and created == []
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Set TEST_DATABASE_URL")
+def test_a_budget_stopped_pair_is_not_comparable_and_keeps_its_diagnostics(tmp_path):
+    # End to end offline: the fake provider accounted as live against isolated 23,000-token test ledgers.
+    # The baseline's single request (about 22,000 reserved) fits; ReAct is refused before a later request.
+    from evaluation import run
+    from investigation.providers import FakeProvider
+
+    def provider():
+        fake = FakeProvider()
+        fake.live = True
+        return fake
+
+    scenario = next(s for s in SCENARIOS["scenarios"] if s["id"] == "susp-new-category-high-amount")
+    stack = run.Stack(os.environ["TEST_DATABASE_URL"])
+    stack.diagnostics_dir = tmp_path
+    try:
+        rows = run.compare_strategies(stack, [scenario], provider, budget_factory=lambda: stack.test_ledger(23_000))
+        row = rows[0]
+        assert "error" not in row, row.get("error")
+        assert row["baseline"]["outcome_class"] == "completed"
+        assert row["react"]["reason"] == "LIVE_TOKEN_BUDGET_EXHAUSTED"
+        assert row["react"]["outcome_class"] == "stopped_by_live_budget_or_ledger"
+        assert row["comparable"] is False and row["not_comparable_because"] == ["stopped_by_live_budget_or_ledger"]
+        assert run.comparison_summary(rows)["pairs"]["comparable"] == 0
+        assert row["react"]["ledger_calls"]["unsettled"] == 0  # nothing left reserved after the refusal
+        assert stack.export_failures == [] and len(stack.exported) == 2  # the stopped run is exported too
+    finally:
+        stack.close()  # deletes the runs' rows; the exported diagnostics stay
+    saved = {p.name.split("__")[1]: json.loads(p.read_text()) for p in tmp_path.iterdir()}
+    assert set(saved) == {"baseline", "react"}
+    assert saved["react"]["job"]["status_reason"] == "LIVE_TOKEN_BUDGET_EXHAUSTED"
+    # Fake usage stays labelled as estimates in the diagnostics, even when accounted as live for sizing.
+    assert all(d["token_basis"].startswith("estimates") for d in saved.values())
+
+
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Set TEST_DATABASE_URL")
 def test_live_run_is_refused_unless_it_matches_the_frozen_manifest(tmp_path):
     from types import SimpleNamespace

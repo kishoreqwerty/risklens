@@ -329,6 +329,97 @@ Also: a new freeze never overwrites an earlier manifest; `live_comparison_v1.jso
 
 **Phase 6 checkpoint.** Ready for a documented checkpoint with broader live evaluation pending. Done and verified offline: isolated, tamper-resistant live-call ledger with the historical carry-over; held-out evaluation set and runner (workflow, retrieval, answers); fixed-evidence baseline vs ReAct comparison with outcome classes and comparability rules; diagnostics preserved before cleanup; optional tracing with sanitized export; Prometheus metrics with optional Prometheus/Grafana/Jaeger; one authorized live comparison (not comparable) recorded with errata. Pending, and not claimed: any comparable live evaluation (needs a new freeze and a budget decision; 18,452 tokens remain, below one ReAct investigation's measured peak need), an LLM-judge or independent human review of answers, hybrid retrieval or reranking (the held-out retrieval set shows weak paraphrase recall), long load tests, durable trace storage, and an explanation of the intermittent Redis/Kafka timing failures.
 
+## live_comparison_v2: final checkpoint, frozen and planned offline (2026-12-12/13 UTC); not run, cap not authorized
+
+**Purpose.** One baseline-then-ReAct pair on `susp-new-category-high-amount`, the scenario of the 2026-12-01 run. **This is a repeatability check, not a fresh quality benchmark:** the scenario has already been examined live and in review, and `checks-v2` was written after, and informed by, that result. Both strategies run on one case built once from the same data. The fixed baseline plan and ReAct's own tool choices can still retrieve different evidence; the report lists shared and strategy-only evidence (offline, all 22 items were shared). No OpenAI request was sent, and the live ledger and its cap were not changed.
+
+**Frozen configuration** (`evaluation/live_comparison_v2.json`, frozen 2026-12-13T01:16:01Z; `./scripts/live_plan.sh check` matches):
+- **Same as v1:** the scenario (sha256 `736fc157…`); model `gpt-5.4-mini-2026-03-17`; prices $0.75 / $4.50 per 1M tokens; both strategies' agent and prompt versions and prompt hashes; `tools-v3` (`1966eea2…`); result schema; retrieval index and corpus (21 chunks, `0ddf5eba…`); all limits (2 repairs, 2 transport retries, 12 tool calls, 8 rounds, 1,200 output tokens per request, 6,000 output / 80,000 input per job, 180 s).
+- **New in v2:** `checks_version` `checks-v2`, and per-file SHA-256 of the code the comparison executes (20 files: `investigation/*.py`, `evaluation/diagnostics.py`, `app/cases.py`, `app/rules.py`, `streaming/cases.py`, `config/rules.json`). These come in addition to the hashes of `scenarios_v1.json`, `checks.py`, `run.py` and `live_plan.py`. Any edit to them makes `check` and the live runner refuse.
+- **Budget:** cap **166,548 (proposed ceiling)**: at most 100,000 more tokens, **$0.45** at $4.50 per 1M; charged at freeze 66,548 (verified against the ledger in a read-only session); reserved 0.
+- **Context, recorded but not compared:** the repeatability note, the pricing source and the git commit.
+- **History:** v1 is unchanged (SHA-256 `bd5dcbe8…` before and after). v2 was frozen three times, each replacing an unused earlier freeze that no run had used: first with cap 130,000; again after the `checks.py` fix below; and finally with the 166,548 ceiling. The earlier files were kept outside the repository.
+
+**Ledger, read in a read-only session (`default_transaction_read_only=on`) on 2026-12-13:**
+- `openai-live`: 66,548 charged, 0 reserved, 6 calls, 0 unsettled.
+- By basis: 27,697 reported usage, 0 conservative charges, 38,851 historical carry-over.
+- Last call: 2026-12-01 00:13:49 UTC. The current budget setting is still 85,000 (remaining 18,452).
+
+**Pricing, verified 2026-12-12 without an inference call:** OpenAI API pricing, Standard tier, `gpt-5.4-mini`: $0.75 input, $0.075 cached input and $4.50 output per 1M tokens (<https://developers.openai.com/api/docs/pricing>). The model page lists `gpt-5.4-mini-2026-03-17` as the default snapshot with the same prices and no long-context surcharge (<https://developers.openai.com/api/docs/models/gpt-5.4-mini>). Regional data-residency endpoints cost 10% more; the provider uses the default endpoint (no base URL is configured).
+
+**Reservations, from the offline planner** (fake provider accounted as if live against isolated test ledgers; `artifacts/evaluation/live-plan-20261213T011619Z/plan.md`, `plan --margin 0.15 --max-additional-usd 0.45`):
+
+| Path | Requests | Reservations (held only while a request is in flight) | Estimated charges |
+|---|---|---|---|
+| Baseline, clean | 1 | 22,066 | 5,046 |
+| Baseline, 2 repairs (as observed on 2026-12-01) | 3 | 22,066 / 28,122 / 34,178 | 5,046 / 6,417 / 7,788 |
+| Baseline, 1 timeout then retry | 2 | 22,066 / 22,066 | 22,066 (full reservation) / 5,046 |
+| ReAct, clean | 5 | 10,101 / 12,789 / 16,462 / 20,933 / 23,984 | 1,856 / 2,463 / 3,294 / 4,307 / 4,996 |
+| ReAct, 2 repairs | 7 | … / 30,041 / 36,097 | … / 6,367 / 7,738 |
+| ReAct, timeout on the last request, then retry | 6 | … / 23,984 / 23,984 | … / 23,984 (full) / 4,996 |
+
+**Pair, cumulative from 66,548 charged.** Peak need = tokens charged so far + the reservation being requested.
+
+| Pair | Largest reservation | Estimated tokens charged | Cap needed (peak need) | At cap 166,548 | At 130,000 (for comparison) |
+|---|---|---|---|---|---|
+| Clean | 23,984 | 21,962 | 107,498 | fits | fits |
+| Baseline 2 repairs + ReAct clean | 34,178 | 36,167 | 121,703 | fits | fits |
+| Baseline timeout + ReAct clean | 23,984 | 44,028 | 129,564 | fits | fits (436 to spare) |
+| Baseline clean + ReAct 2 repairs | 36,097 | 36,067 | 130,974 | fits | ReAct request 7 refused |
+| Baseline clean + ReAct timeout | 23,984 | 45,946 | 131,482 | fits | ReAct request 6 refused |
+| Baseline 2 repairs + ReAct 2 repairs | 36,097 | 50,272 | 145,179 | fits | ReAct request 6 refused |
+| Baseline 2 repairs + ReAct timeout | 34,178 | 60,151 | 145,687 | fits | ReAct request 6 refused |
+| Baseline timeout + ReAct 2 repairs | 36,097 | 58,133 | 153,040 | fits | ReAct request 6 refused |
+| Baseline timeout + ReAct timeout (worst estimated) | 23,984 | 68,012 | 153,548 | fits (13,000 to spare) | ReAct request 6 refused |
+| Clean, every call ambiguous (each charged its full reservation) | 23,984 | — | 172,883 | ReAct request 5 refused | ReAct request 4 refused |
+| Baseline 2 repairs, every call ambiguous | 34,178 | — | 235,183 | ReAct request 2 refused | baseline request 3 refused |
+
+The largest individual reservation on any path is 36,097. A refused request is never sent. Its run ends `LIVE_TOKEN_BUDGET_EXHAUSTED`, and the pair is reported as not comparable.
+
+**Calibration against the 2026-12-01 live run** (same prompts, tools and limits):
+- **Reservations:** live ReAct reservations were within 0.6% of the planner's (10,101 / 12,838 / 16,557 against 10,101 / 12,789 / 16,462). Live baseline repair reservations were lower (26,351 / 31,146 against 28,122 / 34,178). The refused v1 request reserved 21,078; the planner gives 20,933.
+- **Charges:** live baseline charges were up to 17% above the planner's estimate (5,901 / 6,840 / 8,187 against 5,046 / 6,417 / 7,788), because real input tokens exceed the characters÷4 estimate. Live ReAct tool-call charges were lower.
+- Peak need is dominated by reservations, which the planner tracks closely.
+
+**Proposed ceiling: 166,548**, chosen for this checkpoint.
+- **Spend bound:** at most 166,548 − 66,548 = 100,000 more tokens. Even if every token were billed at the output price, that is 100,000 × $4.50 / 1,000,000 = **$0.45**, exactly the limit. The planner's check passes (`within`).
+- **Coverage:** all nine estimated paths fit, including timeouts and repairs in both strategies. The worst needs 153,548, leaving 13,000 tokens to spare.
+- **Not covered:** the case where every call ends ambiguously and is charged its full reservation (172,883 for the clean pair). There, a request is refused before it is sent, and the pair is reported as not comparable.
+- **Smallest cap with the planner's 15% margin:** 130,000 ($0.2855). It covers only the clean and two-baseline-repair pairs. A single ReAct timeout or a second ReAct repair would be refused, so it was not chosen for this checkpoint.
+
+**Offline comparison** (fake provider, `./scripts/run_evaluation.sh --layers comparison --scenarios susp-new-category-high-amount`, report `artifacts/evaluation/20261213T010529Z-fake/`):
+- **Result:** both strategies completed; the pair is comparable; 22 evidence items shared; 0 checks failed (`checks-v2`).
+- **Labelling:** tokens are labelled as estimates in the report (characters / 4) and in the diagnostics.
+- **Exports:** 2 diagnostics files and 2 snapshots exported, 0 export failures. After cleanup, `risklens_test` has 0 jobs and 0 provider calls for those runs, while the files remain.
+- **Budget-stopped pair, end to end offline:** 23,000-token test ledgers; the baseline completed and ReAct was refused (`LIVE_TOKEN_BUDGET_EXHAUSTED`). The pair is marked not comparable (`stopped_by_live_budget_or_ledger`), and both runs' diagnostics were kept after cleanup.
+
+**Bug found and fixed:** `evaluation/checks.py` returned no `checks_version` for runs without an answer, such as budget-stopped, failed or provider-error runs. In the comparison layer, that turned a budget-stopped pair into a `harness_error` and dropped the stopped run's details from the report. The pair was still marked not comparable, and diagnostics were exported before the checks ran. Check results are unchanged, so the version stays `checks-v2`.
+
+**Planner changes** (`evaluation/live_plan.py`):
+- per-file code pinning and `checks_version`;
+- a read-only ledger session at freeze;
+- per-path "cap needed" and largest reservation, with the refused request named by strategy and request number;
+- a cap recommendation with an explicit margin and the spend limit;
+- the reserved-versus-charged note;
+- informational `context` in the manifest.
+
+The runner's fail-closed checks are unchanged.
+
+**The runner loads and enforces v2** (tests in `tests/test_evaluation.py`):
+- `latest_manifest()` is `live_comparison_v2.json`.
+- `verify_live_run`, the gate the live runner passes before it creates any provider, accepts only the exact frozen configuration. The test ledger used is in `risklens_test`, brought to 66,548 charged and 0 reserved.
+- It refuses caps of 85,000 and 130,000 (`budget cap … != frozen 166548`) and a ledger that differs from the frozen state.
+- The command the `live-evaluation` service runs (`--provider openai --layers comparison`), with every opt-in set but the current 85,000 budget, loads v2 by default and refuses with "nothing was sent". No provider object is created. The test used a dummy key and an unreachable base URL.
+
+**Tests** (fake provider, `risklens_test`, paid tests disabled; the full suite also used Kafka and Redis database 15):
+- `ruff check .`: clean.
+- `tests/test_evaluation.py` and `tests/test_tracing.py`: 36 passed. New tests cover: refused-request detail, cap recommendation, code-hash detection, v2 manifest contents and the $0.45 bound, the end-to-end budget-stopped pair, v2 loading and enforcement, and the CLI refusal.
+- **Full backend suite: 288 passed, 1 skipped** (the paid live test) in 516.8 s. It ran under an outer `timeout 1500` and `faulthandler_timeout=300`; no stack dumps were triggered.
+- One earlier run of the evaluation files failed with `OSError: Cannot allocate memory` while another project's container used 4.1 GiB of the 7.7 GiB Docker VM; the rerun passed.
+- Secret scan of the diff and the v2 manifest: no matches. `scripts/check_staged.py` passed on the staged files.
+
+**Not done, pending separate approval:** the paid run itself, and changing `INVESTIGATION_LIVE_TOKEN_BUDGET` from 85,000 to 166,548. Until both happen, the runner refuses (`budget cap 85000 != frozen 166548`; tested). Commands: docs/OPERATIONS.md, "Live strategy comparison".
+
 ## Live comparison run (2026-12-01 00:13 UTC): one pair, not comparable
 
 Exactly one authorized execution of the frozen comparison (`docker compose --profile live-test build live-evaluation`, then `run --rm live-evaluation`). The image was checked to contain the frozen versions, prompt hashes and evaluation-code hashes, and the runner's own manifest check passed (ledger before: 38,851 charged, 0 reserved). No rerun. Reports (git-ignored): `artifacts/live-runs/2026-12-01-live-comparison/` (report, both snapshots, the manifest, the pre-run plan and an export of the ledger calls), also in `artifacts/evaluation/20261201T001330Z-openai/`.
