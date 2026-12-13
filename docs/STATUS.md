@@ -329,7 +329,58 @@ Also: a new freeze never overwrites an earlier manifest; `live_comparison_v1.jso
 
 **Phase 6 checkpoint.** Ready for a documented checkpoint with broader live evaluation pending. Done and verified offline: isolated, tamper-resistant live-call ledger with the historical carry-over; held-out evaluation set and runner (workflow, retrieval, answers); fixed-evidence baseline vs ReAct comparison with outcome classes and comparability rules; diagnostics preserved before cleanup; optional tracing with sanitized export; Prometheus metrics with optional Prometheus/Grafana/Jaeger; one authorized live comparison (not comparable) recorded with errata. Pending, and not claimed: any comparable live evaluation (needs a new freeze and a budget decision; 18,452 tokens remain, below one ReAct investigation's measured peak need), an LLM-judge or independent human review of answers, hybrid retrieval or reranking (the held-out retrieval set shows weak paraphrase recall), long load tests, durable trace storage, and an explanation of the intermittent Redis/Kafka timing failures.
 
-## live_comparison_v2: final checkpoint, frozen and planned offline (2026-12-12/13 UTC); not run, cap not authorized
+## live_comparison_v2 run (2026-12-13 01:52 UTC): one pair, comparable; a repeatability check
+
+Exactly one authorized execution of the frozen v2 comparison, with cumulative cap 166,548 and at most $0.45 of additional spend. No rerun.
+
+**Pre-run checks** (all matched; any mismatch would have stopped the run before a request was sent):
+- **Code:** clean working tree at commit `8612deb`; `./scripts/live_plan.sh check` matched.
+- **Ledger** (read-only): 66,548 charged, 0 reserved, 6 calls, 0 unsettled.
+- **`.env.openai`:** only `INVESTIGATION_LIVE_TOKEN_BUDGET` changed, from 85,000 to 166,548. A hash of all other lines was identical before and after; mode stayed 600. The model and prices match the manifest, and no base URL is set.
+- **Image:** `risklens-live-evaluation` was rebuilt, and its code, evaluation hashes and `checks-v2` match the manifest. It contains no `.env` files.
+- **Runner gate:** passed (`live_verification`: manifest `live-comparison-v2`, ledger before 66,548 / 0).
+
+**Result: both strategies completed, and the pair is comparable.**
+
+| | Baseline | ReAct |
+|---|---|---|
+| Status / outcome class | completed / `completed` (outcome `complete`) | completed / `completed` (outcome `complete`) |
+| Required-evidence coverage | 1.0 (22 items) | 1.0 (22 items) |
+| Evidence | fixed plan, 4 tool calls | 4 tools chosen by the model; 20 items shared with the baseline, 2 different guidance chunks each |
+| Provider calls | 2 (1 initial + 1 repair), 0 transport retries | 7 (5 initial + 2 repairs), 0 transport retries |
+| Validation failures → repairs | `OUTPUT_TRUNCATED` (1,200-token output limit, finish reason `length`) | `OUTPUT_TRUNCATED` (round 5); then `INVALID_FINAL_OUTPUT` (round 6): 3 cited pattern IDs were missing from `evidence_references` |
+| Actual tokens (provider-reported) | 10,686 input / 2,156 output (0 reasoning) | 29,607 input / 3,405 output (0 reasoning) |
+| Ledger charged / sum of reservations | 12,842 / 48,952 | 33,012 / 146,825 |
+| Latency | 11.5 s job (provider 6.5 s + 4.9 s) | 18.4 s job (provider 0.6–5.4 s per call) |
+| `checks-v2` failures | none (1 not applicable: unstored-data context) | `absence_not_listed_as_conflict`: listed "model scoring was unavailable" as conflicting evidence (1 not applicable) |
+| Estimated cost (standard prices, no cached-input discount) | $0.0177 | $0.0375 |
+
+**Ledger after** (read-only): **112,402 charged (+45,854), 0 reserved, 15 calls (+9), 0 unsettled**; 54,146 remain under 166,548.
+- All 9 calls were answered and charged their reported usage (input + output). There were no conservative full-reservation charges.
+- The largest single reservation was 33,783. Peak need was 137,558, at ReAct request 7 (its second repair). A 130,000 cap would have refused that request before it was sent.
+- **Estimated cost:** 40,293 input × $0.75 / 1M + 5,561 output × $4.50 / 1M = **$0.0552**. This is an estimate from provider-reported tokens at the verified standard prices; any cached-input discount would make it lower. The billed amount was not checked against the OpenAI dashboard.
+
+**Compared with the plan and with v1:**
+- **Path taken:** baseline 1 repair, ReAct 2 repairs. That falls between the planner's estimated paths (peak 121,703–145,179) and is covered by the frozen cap.
+- **Reservations:** ReAct's first four matched the v1 live run exactly (10,101 / 12,838 / 16,557 / 21,078). In v1 the budget refused the 21,078 reservation; this time it fit.
+- **Charges:** live charges again exceeded the planner's characters÷4 estimates for the large requests.
+
+**What this shows and does not show:**
+- **It is a repeatability check on one already-examined synthetic scenario,** with one execution and one model; it is not a fresh quality benchmark.
+- **Both strategies produced validated, complete answers** with full required-evidence coverage. The baseline used fewer calls and tokens (12,842 against 33,012 charged) and less time. ReAct needed two repairs.
+- **The `checks-v2` difference** (ReAct listing an unavailable score as conflicting evidence) comes from a check written after, and informed by, the v1 result. It is a diagnostic observation, not an independent quality measurement.
+- **No claim is made about which strategy is better in general.** Checks are deterministic proxies by one author; there was no LLM judge and no independent review.
+
+**Artifacts** (git-ignored):
+- `artifacts/live-runs/2026-12-13-live-comparison-v2/`: report, both diagnostics, both snapshots, the manifest, the pre-run plan, `ledger_calls.csv` (calls 7–15) and the run log (secret scan: no matches).
+- The same report is also in `artifacts/evaluation/20261213T015202Z-openai/`.
+
+**State left:**
+- `.env.openai` keeps `INVESTIGATION_LIVE_TOKEN_BUDGET=166548`.
+- The runner now refuses any further v2 run, because the ledger (112,402) no longer matches the frozen 66,548.
+- The development investigation worker uses the fake provider.
+
+## live_comparison_v2: final checkpoint, frozen and planned offline (2026-12-12/13 UTC); ran once on 2026-12-13 (above)
 
 **Purpose.** One baseline-then-ReAct pair on `susp-new-category-high-amount`, the scenario of the 2026-12-01 run. **This is a repeatability check, not a fresh quality benchmark:** the scenario has already been examined live and in review, and `checks-v2` was written after, and informed by, that result. Both strategies run on one case built once from the same data. The fixed baseline plan and ReAct's own tool choices can still retrieve different evidence; the report lists shared and strategy-only evidence (offline, all 22 items were shared). No OpenAI request was sent, and the live ledger and its cap were not changed.
 

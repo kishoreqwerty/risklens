@@ -191,7 +191,7 @@ docker compose --profile live-test build live-evaluation
 docker compose --profile live-test run --rm live-evaluation
 ```
 
-**`live_comparison_v2` (frozen 2026-12-13; planned offline, not run).** This is a repeatability check of the same scenario, not a fresh benchmark; plan and numbers are in docs/STATUS.md. The proposed ceiling is 166,548 (at most 100,000 more tokens, or $0.45 at $4.50 per 1M). It is **not** authorized. Until `INVESTIGATION_LIVE_TOKEN_BUDGET` is changed with approval, the runner refuses (`budget cap 85000 != frozen 166548`). How it was frozen (no provider call; the ledger is read in a read-only session):
+**`live_comparison_v2` (frozen 2026-12-13; run once on 2026-12-13 after authorization; results in docs/STATUS.md. Any further live run needs a new freeze, because the ledger has moved).** This is a repeatability check of the same scenario, not a fresh benchmark; plan and numbers are in docs/STATUS.md. The proposed ceiling is 166,548 (at most 100,000 more tokens, or $0.45 at $4.50 per 1M). It is **not** authorized. Until `INVESTIGATION_LIVE_TOKEN_BUDGET` is changed with approval, the runner refuses (`budget cap 85000 != frozen 166548`). How it was frozen (no provider call; the ledger is read in a read-only session):
 
 ```sh
 ./scripts/live_plan.sh freeze --scenario susp-new-category-high-amount --model gpt-5.4-mini-2026-03-17 \
