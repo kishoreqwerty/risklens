@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     # on the merchant-authenticated /v1 routes, then 429 with Retry-After. 0 disables the limit.
     rate_limit_requests: int = Field(default=1200, ge=0, le=1_000_000)
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    # Investigation and question job backpressure (Phase 7). A new job is refused (503 QUEUE_FULL with
+    # Retry-After) while the merchant has this many unfinished (queued or running) jobs, or the shared queue
+    # has the total. Existing jobs are still returned for repeated requests.
+    investigation_queue_max_per_merchant: int = Field(default=20, ge=1, le=10_000)
+    investigation_queue_max_total: int = Field(default=100, ge=1, le=100_000)
+    investigation_queue_retry_after_seconds: int = Field(default=30, ge=1, le=3600)
     # Model scoring. No bundle path means rule-only decisions (status "unavailable").
     model_bundle_path: Path | None = None
     # true: refuse to start if the configured bundle fails validation.

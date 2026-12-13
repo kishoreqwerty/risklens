@@ -335,11 +335,11 @@ Check `docker stats --no-stream`. All Compose projects share one Docker Desktop 
 
 ## Upgrading to Phase 7
 
-Data and volumes are kept. Migration 011 adds the analyst tables (memberships, membership events, sessions, sign-in requests); migration 012 adds three nullable columns to `investigation_jobs` (`waiting_reason`, `waiting_detail`, `waiting_since`); migration 013 adds the rate-limit counter table `api_rate_limits`. None of them changes existing rows. With the rate limit on (the default), the API refuses to start until 013 is applied. Rebuild every RiskLens image so all services run the same code:
+Data and volumes are kept. Migration 011 adds the analyst tables (memberships, membership events, sessions, sign-in requests); migration 012 adds three nullable columns to `investigation_jobs` (`waiting_reason`, `waiting_detail`, `waiting_since`); migration 013 adds the rate-limit counter table `api_rate_limits`; migration 014 adds a partial index for counting unfinished jobs. None of them changes existing rows. With the rate limit on (the default), the API refuses to start until 013 is applied. Rebuild every RiskLens image so all services run the same code:
 
 ```sh
 docker compose --profile investigation --profile streaming build
-docker compose run --rm api python -m app.database          # migrations 011-013
+docker compose run --rm api python -m app.database          # migrations 011-014
 docker compose up -d --wait api
 ```
 
@@ -392,6 +392,31 @@ Troubleshooting (the dashboard shows the code from `?sign_in_error=`): `SIGN_IN_
 - Membership management by named operators (`python -m app.analysts`), with periodic review of `analyst_membership_events`.
 - Merchant API keys only on servers (ingestion), never in browsers; rotate them through `MERCHANT_API_KEYS`.
 - Not implemented: single logout at the provider, multi-factor policy (delegated to the provider), an admin UI, expired-session cleanup (rows are kept; a periodic `DELETE FROM analyst_sessions WHERE expires_at < now() - interval '30 days'` is enough).
+
+## Investigation job queue full (backpressure, Phase 7)
+
+New investigations and questions are refused with 503 `QUEUE_FULL` once too many jobs are unfinished, so a slow, stopped or incompatible worker cannot accumulate an unbounded backlog. Settings are read by the API (`.env` or its environment) at startup:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `INVESTIGATION_QUEUE_MAX_PER_MERCHANT` | `20` | Unfinished jobs one merchant may have (1 – 10,000). |
+| `INVESTIGATION_QUEUE_MAX_TOTAL` | `100` | Unfinished jobs across all merchants (1 – 100,000). |
+| `INVESTIGATION_QUEUE_RETRY_AFTER_SECONDS` | `30` | `Retry-After` sent with `QUEUE_FULL` (1 – 3,600). |
+
+- **Why these defaults (chosen; the spec gives no numbers):** one worker runs 2 jobs at a time (`INVESTIGATION_WORKER_CONCURRENCY`). A live investigation took 11–19 s per strategy, so 100 jobs is roughly 10–15 minutes of work for one worker. 20 per merchant keeps one merchant from taking the whole queue. Raise the total when you run more workers.
+- **What counts:** status `queued` or `running`. That includes running jobs whose lease expired (their worker died) until a worker reclaims them or an operator cancels them, and queued jobs waiting for a compatible worker (`waiting_reason` `VERSION_MISMATCH` or `LEGACY_UNVERSIONED`).
+- **When a slot frees:** when a job ends `completed`, `incomplete` or `failed`.
+- **Admission:** serialized in PostgreSQL by a transaction-scoped advisory lock, so it is atomic across all API processes. For each submission, the API returns an existing job for the same request first (idempotency), then counts, then inserts the job and its audit record.
+  - A refused submission writes nothing.
+  - Workers, reads and transaction ingestion never take the lock.
+  - Migration 014 adds a partial index on unfinished jobs so the count stays cheap.
+- **When the queue is full:**
+  1. `python -m investigation.admin waiting` lists unfinished jobs and why each waits.
+  2. Jobs with a `waiting_reason` never run until a compatible worker exists. Fix the deployment (see the next section), or cancel the ones that should not run: `python -m investigation.admin cancel --job <id> --note "<why>"`. Cancelling frees the slot at once.
+  3. Otherwise, start or scale workers (`INVESTIGATION_WORKER_CONCURRENCY`, or more worker containers), or raise the limits.
+- **Monitoring:** `risklens_investigation_jobs_queue_full_total{kind, scope}` counts refusals (with `METRICS_PORT`); the existing job metrics show the backlog.
+- **Upgrading:** apply migration 014 with the others: `docker compose run --rm api python -m app.database`.
+- **Scope:** the evaluation harness creates jobs directly, not through the API, and is not limited.
 
 ## Jobs no worker will run (Phase 7)
 

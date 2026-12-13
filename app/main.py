@@ -519,14 +519,33 @@ def create_app(settings: Settings | None = None):
                 "note": None if snapshot is not None else "Evidence snapshot was not recorded for this run "
                                                           "(job finished before snapshots were stored)."}
 
+    # Backpressure for new jobs (investigation/jobs.py): admission is atomic across API processes.
+    queue_limits = jobs.QueueLimits(settings.investigation_queue_max_per_merchant,
+                                    settings.investigation_queue_max_total,
+                                    settings.investigation_queue_retry_after_seconds)
+
+    def queue_full(kind: str, error: jobs.QueueFull) -> HTTPException:
+        obs.JOBS_QUEUE_FULL.labels(kind, error.scope).inc()
+        whose = "This merchant has" if error.scope == "merchant" else "The shared investigation queue has"
+        return HTTPException(503, {"code": "QUEUE_FULL", "scope": error.scope,
+                                   "message": f"{whose} {error.unfinished} unfinished jobs (limit {error.limit}). "
+                                              "Nothing was created; retry after Retry-After seconds.",
+                                   "limit": error.limit, "unfinished": error.unfinished,
+                                   "retry_after_seconds": error.retry_after_seconds},
+                             headers={"Retry-After": str(error.retry_after_seconds)})
+
     @app.post("/v1/cases/{case_id}/investigations", response_model=InvestigationView, status_code=202)
     def start_investigation(case_id: UUID, response: Response,
                             principal: Annotated[authz.Principal, Depends(principal_for("jobs:start"))]):
         merchant_id = principal.merchant_id
-        with database() as connection:
-            case = owned_case(connection, merchant_id, case_id)
-            row, created = jobs.create_job(connection, merchant_id, case, "investigation",
-                                           jobs.investigation_dedup_key(case_id), None, actor=principal.actor())
+        try:
+            with database() as connection:
+                case = owned_case(connection, merchant_id, case_id)
+                row, created = jobs.create_job(connection, merchant_id, case, "investigation",
+                                               jobs.investigation_dedup_key(case_id), None, actor=principal.actor(),
+                                               limits=queue_limits)
+        except jobs.QueueFull as error:
+            raise queue_full("investigation", error) from error
         if not created:
             response.status_code = 200
         return job_view(row)
@@ -548,14 +567,16 @@ def create_app(settings: Settings | None = None):
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")],
     ):
         merchant_id = principal.merchant_id
-        with database() as connection:
-            case = owned_case(connection, merchant_id, case_id)
-            try:
+        try:
+            with database() as connection:
+                case = owned_case(connection, merchant_id, case_id)
                 row, created = jobs.create_job(connection, merchant_id, case, "question",
                                                f"question:{idempotency_key}", body.model_dump(),
-                                               actor=principal.actor())
-            except jobs.Conflict as error:
-                raise HTTPException(409, str(error)) from error
+                                               actor=principal.actor(), limits=queue_limits)
+        except jobs.Conflict as error:
+            raise HTTPException(409, str(error)) from error
+        except jobs.QueueFull as error:
+            raise queue_full("question", error) from error
         if not created:
             response.status_code = 200
         return job_view(row)

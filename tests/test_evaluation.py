@@ -262,9 +262,12 @@ def test_v2_manifest_pins_code_and_checks_and_keeps_v1_as_recorded():
 
 
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Set TEST_DATABASE_URL")
-def test_live_runner_loads_the_newest_manifest_and_enforces_it():
+def test_live_runner_loads_the_newest_manifest_and_enforces_it(tmp_path):
     # verify_live_run is the gate the live runner passes before it creates any provider. A test ledger in
     # risklens_test is brought to the frozen state (charged, 0 reserved); the live ledger is never touched.
+    # v2 pins the code it ran with (run once on 2026-12-13), so any later edit to pinned code must make the
+    # gate refuse v2 itself. Acceptance is checked with a manifest re-frozen from the current code (same
+    # budget and context), which is what a new freeze would write.
     from types import SimpleNamespace
     from uuid import uuid4
 
@@ -287,7 +290,18 @@ def test_live_runner_loads_the_newest_manifest_and_enforces_it():
                                    investigation_live_token_budget=cap, live_ledger_database_url=url,
                                    live_ledger_id=ledger_id)
 
-        args = SimpleNamespace(manifest=str(newest))
+        current = live_plan.frozen_values(stack.db, stack.settings, manifest["scenario"]["id"], manifest["model"],
+                                          manifest["prices_usd_per_mtok"]["input"],
+                                          manifest["prices_usd_per_mtok"]["output"])
+        stale = live_plan.differences({k: v for k, v in manifest.items() if k in current}, current)
+        if stale:  # pinned code changed since v2: the real v2 manifest is refused, naming what changed
+            with pytest.raises(SystemExit) as refused:
+                run.verify_live_run(SimpleNamespace(manifest=str(newest)), live(manifest["budget"]["cap"]), stack,
+                                    {"comparison"}, [scenario])
+            assert all(line in str(refused.value) for line in stale)
+        refrozen = tmp_path / "live_comparison_v2.json"
+        refrozen.write_text(json.dumps({**manifest, **current}))
+        args = SimpleNamespace(manifest=str(refrozen))
         accepted = run.verify_live_run(args, live(manifest["budget"]["cap"]), stack, {"comparison"}, [scenario])
         assert accepted["manifest"] == "live-comparison-v2"
         assert (accepted["ledger_before"]["charged_tokens"], accepted["ledger_before"]["reserved_tokens"]) == (66_548, 0)

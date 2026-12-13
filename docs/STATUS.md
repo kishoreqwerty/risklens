@@ -245,6 +245,58 @@ The spec asks for "API rate limiting, request size limits" without details. Choi
 - No load test of the limiter.
 - Queue backpressure and bounded worker concurrency are next.
 
+### 7. Investigation job backpressure (2026-12-13, in the working tree, not committed)
+
+The spec asks for "backpressure" without limits. Choices made are marked "Chosen".
+
+**Paths traced:** both submission paths go from the API (`POST /v1/cases/{id}/investigations` and `/questions`) to `investigation/jobs.create_job`. It inserts with `ON CONFLICT (merchant_id, dedup_key) DO NOTHING` plus a `<kind>.requested` audit record in one transaction; otherwise it returns the existing job, or 409 if the request differs. Workers claim compatible jobs with `FOR UPDATE SKIP LOCKED`. Jobs requested for other versions stay `queued` with a `waiting_reason` until an operator cancels them (failed / `OPERATOR_CANCELLED`).
+
+**Limits** (API settings; all chosen):
+- `INVESTIGATION_QUEUE_MAX_PER_MERCHANT` = 20 and `INVESTIGATION_QUEUE_MAX_TOTAL` = 100 unfinished jobs, with `INVESTIGATION_QUEUE_RETRY_AFTER_SECONDS` = 30.
+- Rationale: one worker runs 2 jobs at a time, and live jobs took 11–19 s, so 100 jobs is about 10–15 minutes of work.
+
+**Counted states:** `queued` and `running`, including running jobs with an expired lease and queued jobs waiting for a compatible worker. A slot frees when the job reaches `completed`, `incomplete` or `failed`, through the worker or an operator cancel.
+
+**Admission** (`create_job(..., limits=...)`):
+- A transaction-scoped advisory lock serializes admissions across all API processes.
+- Inside it, the existing job for the key is returned first, so idempotency holds when full and a changed question under a used key is still 409. Then the merchant and total counts are checked, and only then are the job and audit record inserted.
+- Workers, reads and ingestion never take the lock.
+- Migration 014 adds a partial index on unfinished jobs.
+
+**Refusal:**
+- 503 `{"code": "QUEUE_FULL", "scope": "merchant"|"total", "message", "limit", "unfinished", "retry_after_seconds"}` with `Retry-After`. The code tells it apart from the 503 for an unavailable database.
+- Nothing is written: no job and no audit record.
+- Metric: `risklens_investigation_jobs_queue_full_total{kind, scope}`.
+
+**Tests: `tests/test_job_queue.py`, 6 tests** (limits 2 per merchant / 3 in total; fake provider; competing submissions released together by a `threading.Barrier`):
+- **Both paths at the merchant limit:** each gets 503 `QUEUE_FULL` with `Retry-After: 30`, and the job and `*.requested` audit counts stay at 2.
+- **Repeats while full:** the investigation and question repeats return the same job (200), and a changed question under a used key is still 409.
+- **Merchant B while A is full:** B gets 202 while A is at its limit; then the shared queue (3 of 3) refuses both merchants with scope `total`.
+- **Last slot:** 8 concurrent new jobs (1 investigation and 7 questions) competing for one slot through two app instances: exactly **1 × 202 and 7 × 503**, 2 jobs and 2 audit records. With the advisory lock removed, the same test failed 4 times out of 5 (more than one admitted); with it, 5 runs out of 5 passed.
+- **Full queue does not block other work:** case and job reads (200) and transaction ingestion (201) work while full; a running (claimed) job still counts; the fake worker drains the queue, and new jobs are then admitted.
+- **Operator cancel:** a stale worker leaves 2 jobs queued with `VERSION_MISMATCH`, and they block a new one. `python -m investigation.admin cancel` turns one into failed / `OPERATOR_CANCELLED`, and the next submission is admitted.
+
+**Example with the defaults:** 20 question submissions got 202 and the 21st got 503 `QUEUE_FULL` (`scope` `merchant`, `limit` 20, `Retry-After: 30`; docs/API.md).
+
+**Other change:** `tests/test_evaluation.py::test_live_runner_loads_the_newest_manifest_and_enforces_it` assumed the v2 manifest still matches the code, but v2 pins `investigation/jobs.py` and was run once on 2026-12-13.
+- The test now asserts the runner refuses v2, naming the changed file.
+- It checks acceptance against a manifest re-frozen from the current code.
+- **Any future live run needs a new freeze.**
+
+**Verification** (`risklens_test`, fake provider; the full suite also used Kafka and Redis database 15):
+- `ruff check .`: clean.
+- `test_job_queue.py`: 6 passed, 5 runs in a row.
+- `test_investigation.py`, `test_dashboard_api.py`, `test_evaluation.py`, `test_metrics.py`, `test_tracing.py`: 120 passed, 1 skipped, plus the one evaluation test above, fixed and rerun.
+- **Full backend suite: 307 passed, 1 skipped** (the disabled paid live test) in 57.4 s.
+- The development database (0 unfinished jobs, read-only check) and the live ledger were not touched. No paid calls.
+
+**Not done:**
+- Migrations 013 and 014 are not applied to the development database.
+- `Retry-After` is a fixed hint, not a backlog estimate.
+- Jobs created directly by the evaluation harness are not limited.
+- Every admission takes one global lock, which is fine at investigation rates but not measured under load.
+- Bounded worker concurrency was already a setting (`INVESTIGATION_WORKER_CONCURRENCY`, default 2) and is unchanged.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -258,7 +310,7 @@ The spec asks for "API rate limiting, request size limits" without details. Choi
 
 - **Phase 7 specification items not done:**
   - PostgreSQL connection pooling: done for the API (section 5); not configurable, no connection check on borrow, not load-tested;
-  - request size limits and per-merchant API rate limits: done (section 6); bounded worker concurrency and queue backpressure: not done;
+  - request size limits and per-merchant API rate limits: done (section 6); investigation job backpressure: done (section 7); worker concurrency is bounded by the existing `INVESTIGATION_WORKER_CONCURRENCY`;
   - sustained or long load at higher rates, with published dispatch lateness;
   - backup/restore verification;
   - container image scanning;

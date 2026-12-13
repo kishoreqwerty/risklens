@@ -111,6 +111,7 @@ The `X-Total-Count` response header holds the number of matching cases.
 
 - Idempotent: returns 202 for a new job, and 200 with the same job for every later request for the same case and agent/prompt version.
 - Records an `investigation.requested` audit event.
+- A **new** job is refused with 503 `QUEUE_FULL` while the job queue is full (see "Job queue limits" below). A repeat of an existing request still returns 200 with its job.
 
 ### GET /v1/cases/{case_id}/investigations/{job_id}
 
@@ -175,6 +176,7 @@ History novelty is scoped to the retrieved window: the indicators are `category_
 ### POST /v1/cases/{case_id}/questions
 
 - Requires an `Idempotency-Key` header. A repeat with the same body returns 200 with the same job; a different body under the same key returns 409.
+- A **new** question is refused with 503 `QUEUE_FULL` while the job queue is full (see "Job queue limits"). Repeats and 409 conflicts behave as above even then.
 - Body: `{"intent": "explain_decision" | "account_activity" | "pattern_check" | "guidance", "question": "<3–300 characters>"}`. Extra fields are rejected (422).
 - Each intent may use only certain tools:
 
@@ -186,6 +188,31 @@ History novelty is scoped to the retrieved window: the indicators are `category_
   | `guidance` | transaction evidence, guidance retrieval |
 
 - The question is passed to the model as quoted data.
+
+### Job queue limits (Phase 7)
+
+Investigations and questions share one queue. A request that would create a new job is admitted only while both of these are below their limits:
+- the merchant's unfinished jobs: `INVESTIGATION_QUEUE_MAX_PER_MERCHANT`, default 20;
+- all merchants' unfinished jobs: `INVESTIGATION_QUEUE_MAX_TOTAL`, default 100.
+
+"Unfinished" means status `queued` or `running`. That includes a running job whose worker lease has expired, and a queued job waiting for a compatible worker (`waiting_reason`). A slot frees when the job ends `completed`, `incomplete` or `failed`, whether finished by a worker or cancelled by an operator (`OPERATOR_CANCELLED`).
+
+Otherwise the request gets 503 with a distinct code. `scope` is `merchant` or `total`, and `Retry-After` is `INVESTIGATION_QUEUE_RETRY_AFTER_SECONDS` (default 30), a fixed hint rather than an estimate:
+
+```http
+HTTP/1.1 503 Service Unavailable
+retry-after: 30
+content-type: application/json
+
+{"detail": {"code": "QUEUE_FULL", "scope": "merchant", "message": "This merchant has 20 unfinished jobs (limit 20). Nothing was created; retry after Retry-After seconds.", "limit": 20, "unfinished": 20, "retry_after_seconds": 30}}
+```
+
+- **Nothing is written on refusal:** no job and no `investigation.requested` or `question.requested` audit record. Jobs accepted earlier are unaffected.
+- **Retrying is safe:** retry the same request after `Retry-After`. For questions, use the same `Idempotency-Key`.
+- **Duplicates still work when full:** a request that matches an existing job returns that job (200) even when the queue is full, and a question that reuses a key with a different body still gets 409.
+- **Admission is atomic across API processes:** when several new jobs compete for the last slot, exactly one is created.
+- **Not affected by a full queue:** case and job reads, transaction ingestion, dispositions and the workers.
+- **Telling 503s apart:** `QUEUE_FULL` differs from the 503 for an unavailable database by its `detail.code`.
 
 ### GET /v1/cases/{case_id}/questions/{job_id}
 

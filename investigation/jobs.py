@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import dataclass
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
@@ -28,10 +29,40 @@ COMPATIBLE = ("(CASE WHEN requested_versions IS NOT NULL THEN requested_versions
               "AND split_part(dedup_key, ':', 4) = %(prompt)s ELSE FALSE END)")
 WAITING = "(status='queued' OR (status='running' AND lease_expires_at < now()))"
 OPERATOR_CANCELLED = "OPERATOR_CANCELLED"
+# Backpressure (Phase 7): unfinished jobs occupy queue capacity. That includes running jobs (also with
+# an expired lease, until a worker reclaims or an operator cancels them) and queued jobs waiting for a
+# compatible worker. A slot is released when the job reaches a TERMINAL status: finished by a worker, or
+# cancelled by an operator (failed / OPERATOR_CANCELLED).
+UNFINISHED = "status IN ('queued', 'running')"
+# Serializes admission across every API process for the length of one transaction, so two new jobs can
+# never both take the last slot. Workers and reads never take it.
+ADMISSION_LOCK = "SELECT pg_advisory_xact_lock(hashtext('risklens_investigation_job_admission'))"
 
 
 class Conflict(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class QueueLimits:
+    per_merchant: int
+    total: int
+    retry_after_seconds: int
+
+
+class QueueFull(Exception):
+    """A new job was refused because the merchant's or the shared queue is at its limit. Nothing was written."""
+
+    def __init__(self, scope: str, limit: int, unfinished: int, retry_after_seconds: int):
+        super().__init__(f"{scope} job queue is full ({unfinished} unfinished, limit {limit})")
+        self.scope, self.limit, self.unfinished, self.retry_after_seconds = scope, limit, unfinished, retry_after_seconds
+
+
+def queue_depth(connection, merchant_id: str) -> dict:
+    """Unfinished jobs: this merchant's and the shared queue's total."""
+    return connection.execute(
+        f"SELECT count(*) FILTER (WHERE merchant_id=%s) AS merchant, count(*) AS total FROM investigation_jobs "
+        f"WHERE {UNFINISHED}", (merchant_id,)).fetchone()
 
 
 def _hash(value) -> str:
@@ -50,10 +81,15 @@ def find_case(connection, merchant_id: str, case_id) -> dict | None:
 
 
 def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: str, question: dict | None,
-               requested_versions: dict | None = None, actor: dict | None = None):
+               requested_versions: dict | None = None, actor: dict | None = None, limits: QueueLimits | None = None):
     """Insert or return the existing job for (merchant, dedup_key). Returns (job, created).
     requested_versions defaults to the ReAct agent's; the evaluation runner passes the baseline's.
-    With tracing on, the creating span's W3C context is stored so the worker continues the trace."""
+    With tracing on, the creating span's W3C context is stored so the worker continues the trace.
+
+    With `limits` (the API), admission is serialized by ADMISSION_LOCK. An existing job for the key is
+    returned first (idempotency holds even when the queue is full; a different request under the key is
+    still a Conflict). Only a new job is checked against the limits, and QueueFull leaves no job row and no
+    `<kind>.requested` audit record."""
     request = {"kind": kind, "case_id": str(case["id"]), "question": question}
     request_hash = _hash(request)
     versions = requested_versions or execution_versions()
@@ -61,6 +97,17 @@ def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: s
                                      "job.requested_agent": versions["agent_version"]}) as current:
         carrier = tracing.inject()
         with connection.transaction():
+            if limits is not None:
+                connection.execute(ADMISSION_LOCK)
+                found = _existing(connection, merchant_id, dedup_key, request_hash, current)
+                if found is not None:
+                    return found, False
+                depth = queue_depth(connection, merchant_id)
+                for scope, limit, unfinished in (("merchant", limits.per_merchant, depth["merchant"]),
+                                                 ("total", limits.total, depth["total"])):
+                    if unfinished >= limit:
+                        tracing.fail(current, "QUEUE_FULL")
+                        raise QueueFull(scope, limit, unfinished, limits.retry_after_seconds)
             row = connection.execute(
                 f"INSERT INTO investigation_jobs (id, merchant_id, case_id, transaction_id, kind, dedup_key, request_hash, "
                 f"question, requested_versions, trace_context) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
@@ -73,15 +120,22 @@ def create_job(connection, merchant_id: str, case: dict, kind: str, dedup_key: s
                        "requested_by": actor})
                 tracing.set_attributes(current, {"job.id": str(row["id"]), "job.created": True})
                 return row, True
-        existing = connection.execute(
-            f"SELECT {VIEW_COLUMNS}, request_hash FROM investigation_jobs WHERE merchant_id=%s AND dedup_key=%s",
-            (merchant_id, dedup_key)).fetchone()
-        if existing["request_hash"] != request_hash:
-            tracing.fail(current, "IDEMPOTENCY_CONFLICT")
-            raise Conflict("Idempotency key already used for a different request")
-        existing.pop("request_hash")
-        tracing.set_attributes(current, {"job.id": str(existing["id"]), "job.created": False})
-        return existing, False
+        return _existing(connection, merchant_id, dedup_key, request_hash, current), False
+
+
+def _existing(connection, merchant_id: str, dedup_key: str, request_hash: str, current) -> dict | None:
+    """The job already stored for (merchant, dedup_key), or None; Conflict if it was for a different request."""
+    existing = connection.execute(
+        f"SELECT {VIEW_COLUMNS}, request_hash FROM investigation_jobs WHERE merchant_id=%s AND dedup_key=%s",
+        (merchant_id, dedup_key)).fetchone()
+    if existing is None:
+        return None
+    if existing["request_hash"] != request_hash:
+        tracing.fail(current, "IDEMPOTENCY_CONFLICT")
+        raise Conflict("Idempotency key already used for a different request")
+    existing.pop("request_hash")
+    tracing.set_attributes(current, {"job.id": str(existing["id"]), "job.created": False})
+    return existing
 
 
 def investigation_dedup_key(case_id, strategy: str = "react") -> str:
