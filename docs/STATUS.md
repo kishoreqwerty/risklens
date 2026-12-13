@@ -177,7 +177,7 @@ How to read the table:
 - **Not done:**
   - There is no connection check on borrow. As measured above, a restart costs about one fast 503 per pooled connection, only until the database is ready again. A larger or busier pool would lose more requests this way; that was not measured.
   - The metrics collector does not use the pool.
-  - Pool behaviour under sustained load and in the isolated reliability check (`scripts/reliability_check.sh`) has not been measured.
+  - Pool behaviour under load was observed only indirectly: the 30-minute sustained run at 48 requests/s with pool 5 had no timeouts or errors (section 12). Pool occupancy was not sampled.
   - The running development API container still runs the previous image until it is rebuilt.
 
 ### 6. HTTP request limits (2026-12-13, in the working tree, not committed)
@@ -548,7 +548,7 @@ This completes spec item 5's "use shadow scoring to evaluate changes". It reuses
 
 ### 12. Sustained load and recovery (2026-12-13, in the working tree, not committed)
 
-Spec item 3: "Run sustained load with published workload and hardware details. Measure p50/p95/p99 and client dispatch lateness." **The harness is done and was verified with two smoke runs on the shared Docker VM. The sustained measurement itself is pending:** no dedicated or approved host was available, and the shared VM is limited to smoke runs by design.
+Spec item 3: "Run sustained load with published workload and hardware details. Measure p50/p95/p99 and client dispatch lateness." **The harness is done, was verified with two smoke runs, and one 30-minute sustained run (run `1d61c893`, 2026-12-13 05:28–06:02 UTC) passed every harness criterion** with rules-only scoring and the fake investigation provider. The results are below, under "Sustained run 1d61c893". 48 requests/s is the tested load, not a measured capacity.
 
 **What was built** (extending the reliability harness):
 - `MODE=sustained` in `scripts/reliability_check.sh`, with the same disposable stack, resource guard, per-run names and clean-up, plus:
@@ -609,9 +609,87 @@ Spec item 3: "Run sustained load with published workload and hardware details. M
 
 **Regression:** `ruff check .` clean; **full backend suite 338 passed, 1 skipped** (the disabled paid live test), including the 7 new tests. The existing reliability phases are unchanged: the default `MODE` is still `reliability`, with the limiter off and two merchants.
 
+#### Sustained run 1d61c893 (2026-12-13, 05:28:49–06:02:44 UTC)
+
+Documented from the run's saved results (`sustained.json`, `sustained-samples.json`, `verify.json`, `verify-jobs.json`, `pause.json`, `stats-steady.txt`, `service-logs.txt`, `events.log`). It was not rerun.
+
+**Command:** `SUSTAINED_APPROVED_HOST=1 MODE=sustained RELIABILITY_IMAGE=risklens-rel/api:local WARMUP_SECONDS=60 STEADY_SECONDS=1800 PAUSE_SECONDS=30 RECOVERY_SECONDS=120 ./scripts/reliability_check.sh`. A 1,800 s steady state cannot start without `SUSTAINED_APPROVED_HOST=1`. The driver was bounded at 2,310 s. Exit code 0.
+
+**Host** (as logged by the run): Apple M5 Pro, 15 CPUs; Docker Desktop VM with 15 CPUs and 8,318,844,928 bytes (7.7 GiB). This is the same machine as the smoke runs. At the start guard the host 1-minute load was 3.73 (limit 15) and Docker memory was 37% (limit 85%). Other activity on the host during the run was not recorded.
+
+**Workload:**
+- 4 merchants × 12 requests/s = **48 requests/s offered**, open loop, seed 11.
+- Mix: 84% new transactions, 5% retries, 10% reads, 1% investigation requests.
+- 32 client threads, 10 s timeout.
+- Rate limiter on (1,200 per 60 s per merchant).
+- Rules-only scoring, API pool 5, one uvicorn worker, fake investigation provider (`fake-heuristic-v1`, `live=False`, concurrency 2).
+- Phases: 60 s warm-up, **1,800 s steady state**, case consumer paused 30.1 s while traffic continued, then 120 s more of recovery, then drain.
+
+**Request counts.** The steady-state figures and the whole-run figures are different windows:
+
+| Window | Duration | Requests (scheduled = completed) | Achieved rate |
+|---|---|---|---|
+| **Steady state** | 1,800 s | **86,400**: 72,636 new transactions, 4,234 retries, 8,670 reads, 860 investigation requests | **48.0 requests/s** |
+| All phases (warm-up + steady + pause + recovery) | 2,010 s | **96,480** | 48.0 requests/s |
+
+**Steady-state results (1,800 s):**
+
+| Measure | Result |
+|---|---|
+| New transactions | 72,636, all 201; p50 / p95 / p99 **3.25 / 6.66 / 12.56 ms**, max 588 ms |
+| Retries | 4,234, all 200 (replayed); p99 10.5 ms |
+| Reads | 8,670, all 200; p99 20.1 ms |
+| Investigation requests | 860: 686 × 202 new, 174 × 200 existing; p99 16.7 ms |
+| Dispatch lateness (client) | p50 0.46 / p95 4.12 / p99 7.52 ms. The whole-run maximum was 509 ms. |
+| Timeouts / unexpected / expected refusals / 429 | 0 / 0 / 0 / 0, across all phases |
+| Outbox unpublished (max / mean) | 10 / 4.3 |
+| Case consumer processing backlog (max / mean) | 10 / 0.3; first-third mean 0.4, last-third mean 0.3 (no upward trend) |
+| Kafka committed lag, max (case / feature group) | 9 / 9 |
+| Investigation queue (max waiting) | 3 |
+| Case consumer rate | mean 40.3 events/s, matching the inflow (not capacity) |
+| Mid-steady resources (one `docker stats` snapshot) | API 8.75% CPU, 68.6 MiB; PostgreSQL 14.2%, 211 MiB; Kafka 4.6%, 514 MiB |
+
+The latency figures are client-measured response times for successful requests. The response-time maximums of 0.35–0.59 s are single outliers; p99 stayed at or below 20 ms for every request kind.
+
+**Recovery.** The case consumer was paused at 06:00:02 for 30.1 s while traffic continued.
+- **Backlog:** peak processing backlog **1,203 events**, and the same peak in committed lag. The peak was reached 29.8 s after the pause started. Cases behind peaked at 174.
+- **Catch-up:** up to 1,249 events/s in a single second after the resume. That is a one-second burst, not a sustained rate.
+- **Time from resume to caught up:** processing **0.7 s**; Kafka committed lag **9.7 s**. Offsets are committed asynchronously, so the committed lag trails processing.
+- **Requests from the pause start to the end of traffic (150 s):** 6,058 new transactions, all 201; p50 / p95 / p99 3.27 / 7.07 / 12.37 ms, max 127 ms.
+
+**After traffic:** drained in 2.0 s, 0 dead letters, 0 restarts of any service, and no warnings or errors in the API, publisher, case consumer, feature worker or investigation worker logs.
+
+**Final reconciliation** (whole run, all phases):
+- **`verify`:**
+  - 81,125 transaction keys submitted and accepted; 81,125 transactions stored, at most one per key; 0 accepted but missing; 0 stored without an accepted response.
+  - Outbox: 81,125 events for 81,125 transactions, 0 unpublished. Decision topic: 81,125 messages, all distinct, 0 redeliveries.
+  - 12,142 cases for the 12,142 transactions that needed one.
+  - The case consumer processed 81,125 events; 0 dead letters.
+- **`verify-jobs`:** 963 investigation requests: 768 new and 195 repeats, 0 refused. 768 jobs for 768 cases, at most one per case. 0 returned job IDs missing, and no case returned more than one job ID. All 768 completed after one attempt.
+
+**Criteria:** all 10 harness criteria passed:
+- achieved ≥ 95% of offered;
+- no unexpected responses or timeouts;
+- no 429s;
+- dispatch lateness p99 ≤ 100 ms;
+- transaction p99 ≤ 250 ms;
+- steady backlog bounded;
+- no upward lag trend;
+- caught up within 60 s of resume;
+- drained after traffic;
+- no dead letters.
+
+The run used rules-only scoring and the fake provider, so it says nothing about model-bundle scoring latency or a live LLM provider.
+
+**Unmeasured in this run** (absent from the artifacts):
+- Memory and CPU over time: there is only one mid-steady `docker stats` snapshot, so memory growth across the 30 minutes was not measured.
+- Pool usage (connections in use or waiting): not sampled.
+- Server-side request latency: only client-side figures were recorded.
+- Host load and other host activity after the start guard.
+
 **Pending, and not claimed:**
-- **The sustained measurement on a dedicated or approved host.** The tested command is in docs/OPERATIONS.md (`SUSTAINED_APPROVED_HOST=1 … STEADY_SECONDS=1800`).
-- Long-run behaviour: memory growth, connection or pool exhaustion over time, rate-limit window boundaries at higher rates.
+- A repeat of the sustained run, to show the results are stable across runs.
+- Long-run behaviour beyond 30 minutes: memory growth, connection or pool exhaustion over time, rate-limit window boundaries at higher rates.
 - Higher offered rates or a search for capacity.
 - Scoring with a model bundle (the runs were rules-only).
 - More than one API worker.
@@ -632,7 +710,7 @@ Spec item 3: "Run sustained load with published workload and hardware details. M
 - **Phase 7 specification items not done:**
   - PostgreSQL connection pooling: done for the API (section 5); not configurable, no connection check on borrow, not load-tested;
   - request size limits and per-merchant API rate limits: done (section 6); investigation job backpressure: done (section 7); worker concurrency is bounded by the existing `INVESTIGATION_WORKER_CONCURRENCY`;
-  - sustained load: harness and two smoke runs done (section 12); the sustained measurement on a dedicated or approved host is pending;
+  - sustained load: done at the tested load of 48 requests/s (section 12, run `1d61c893`: 30-minute steady state, all criteria passed, rules-only scoring, fake provider); higher rates, model scoring and multiple workers not measured;
   - backup/restore verification: done as a repeatable drill (section 8); no point-in-time recovery or scheduled backups;
   - container image scanning: done (section 9); both images pass (0 fixable HIGH/CRITICAL); unfixed findings reported;
   - a model promotion/rollback procedure: done with a drill (section 10); candidate shadow scoring: done (section 11);
