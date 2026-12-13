@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     rules_path: Path = Path("config/rules.json")
     db_connect_timeout: int = Field(default=5, ge=1, le=60)
     db_statement_timeout_ms: int = Field(default=5000, ge=100, le=60000)
+    # API connection pool, per API process (total connections = processes x maximum, plus the
+    # other services' own connections). A request waits up to the checkout timeout for a free
+    # connection, then gets 503.
+    db_pool_max_size: int = Field(default=5, ge=1, le=100)
+    db_pool_timeout_seconds: float = Field(default=2.0, gt=0, le=60)
     # Model scoring. No bundle path means rule-only decisions (status "unavailable").
     model_bundle_path: Path | None = None
     # true: refuse to start if the configured bundle fails validation.

@@ -79,7 +79,7 @@ def dash():
                            json={"action": action, "expected_version": version})
 
     yield SimpleNamespace(client=client, db=db, merchants=merchants, headers=headers, case=case, dispose=dispose,
-                          url=url, analyst=analyst, acting=acting)
+                          url=url, analyst=analyst, acting=acting, settings=settings)
     for email in analysts:
         db.execute("DELETE FROM analyst_sessions WHERE email=%s", (email,))
         db.execute("DELETE FROM analyst_memberships WHERE email=%s", (email,))
@@ -110,6 +110,23 @@ def test_case_queue_returns_503_when_pool_is_full_and_recovers(dash):
             held.enter_context(pool.connection())
         assert read_queue().status_code == 503
     assert read_queue().status_code == 200
+
+
+def test_pool_size_and_checkout_timeout_come_from_settings(dash):
+    # DB_POOL_MAX_SIZE=1 and a short DB_POOL_TIMEOUT_SECONDS: holding the single connection makes
+    # the next request wait that long and return 503; releasing it makes the same request succeed.
+    small = dash.settings.model_copy(update={"db_pool_max_size": 1, "db_pool_timeout_seconds": 0.2})
+    with TestClient(create_app(small)) as client:
+        pool = client.app.state.db_pool
+        assert (pool.max_size, pool.timeout) == (1, 0.2)
+
+        def read_queue():
+            return client.get("/v1/cases", headers=dash.headers(), params={"limit": 1})
+
+        assert read_queue().status_code == 200
+        with pool.connection():
+            assert read_queue().status_code == 503
+        assert read_queue().status_code == 200
 
 
 def test_queue_filters_sorting_pagination_and_amounts(dash):

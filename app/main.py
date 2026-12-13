@@ -68,8 +68,8 @@ def create_app(settings: Settings | None = None):
                 "row_factory": dict_row,
             },
             min_size=1,
-            max_size=5,
-            timeout=2.0,
+            max_size=settings.db_pool_max_size,
+            timeout=settings.db_pool_timeout_seconds,
             open=False,
         )
         try:

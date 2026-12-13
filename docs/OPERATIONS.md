@@ -8,6 +8,21 @@ Start Docker Desktop and wait until its engine is ready. Run `docker version` an
 
 Run `docker compose logs --tail=100 api` and `docker compose logs --tail=100 db`. Confirm the migration command completed. Run `docker compose run --rm api python -m app.database` if the schema is missing.
 
+## API database connection pool
+
+The API borrows PostgreSQL connections from a pool. Two settings control it (`.env` or the API container's environment). The API reads them when it starts, so recreate the API after changing them.
+
+| Setting | Default | Allowed | Meaning |
+| --- | --- | --- | --- |
+| `DB_POOL_MAX_SIZE` | `5` | 1–100 | Most connections one API process holds at once. The pool keeps at least 1 open and grows up to this number. |
+| `DB_POOL_TIMEOUT_SECONDS` | `2.0` | more than 0, up to 60 | How long a request waits for a free connection before the API answers **503** ("Database unavailable; retry safely with the same idempotency key"). |
+
+- **The maximum applies per API process.** Each process (each API container, or each worker if you run uvicorn with `--workers N`) has its own pool. The Compose API runs one process. Worst case for the API: `API processes × DB_POOL_MAX_SIZE`. For example, 3 containers with 2 workers each and `DB_POOL_MAX_SIZE=5` can hold 30 connections.
+- **Other services open their own connections** and must fit too: the investigation worker, the outbox publisher, the streaming consumers, migrations, `python -m app.analysts`, and the API's metrics collector (only when `METRICS_PORT` is set; it does not use the pool). Keep the total below PostgreSQL's `max_connections` (100 in the Compose database), leaving room for administration.
+- **Invalid values stop startup.** A value outside the range, or one that is not a number, makes the API exit with a validation error that names the setting, for example `db_pool_max_size: Input should be greater than or equal to 1`.
+- **503s with a healthy database** mean every connection was busy for the whole timeout. Raise `DB_POOL_MAX_SIZE` only if the database has connections to spare; otherwise add capacity or reduce load. A longer timeout trades 503s for slower responses.
+- **After a PostgreSQL restart,** a request can still get one 503 for each stale pooled connection. The pool discards the connection and the next request reconnects.
+
 ## Database authentication fails after changing .env
 
 The PostgreSQL volume retains its initial password. Restore the original local .env or deliberately change the database role password. Re-running setup_local.py preserves the file. Avoid deleting a volume with useful data.

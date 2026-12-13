@@ -1,5 +1,6 @@
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.main import create_app
 from app.settings import Settings
@@ -52,3 +53,36 @@ def test_invalid_payload_rejected_before_database(client, field, value):
         headers={"X-API-Key": "validation-only-key-at-least-24", "Idempotency-Key": "test-key"},
     )
     assert result.status_code == 422
+
+
+def test_pool_settings_defaults_and_environment(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused/unused")
+    monkeypatch.setenv("MERCHANT_API_KEYS", '{"validation-merchant": "validation-only-key-at-least-24"}')
+    defaults = Settings(_env_file=None)
+    assert (defaults.db_pool_max_size, defaults.db_pool_timeout_seconds) == (5, 2.0)
+    monkeypatch.setenv("DB_POOL_MAX_SIZE", "12")
+    monkeypatch.setenv("DB_POOL_TIMEOUT_SECONDS", "0.5")
+    configured = Settings(_env_file=None)
+    assert (configured.db_pool_max_size, configured.db_pool_timeout_seconds) == (12, 0.5)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("DB_POOL_MAX_SIZE", "0"),
+        ("DB_POOL_MAX_SIZE", "101"),
+        ("DB_POOL_MAX_SIZE", "five"),
+        ("DB_POOL_TIMEOUT_SECONDS", "0"),
+        ("DB_POOL_TIMEOUT_SECONDS", "-1"),
+        ("DB_POOL_TIMEOUT_SECONDS", "61"),
+        ("DB_POOL_TIMEOUT_SECONDS", "soon"),
+    ],
+)
+def test_invalid_pool_settings_stop_startup_with_the_setting_named(monkeypatch, name, value):
+    # The API builds Settings when it starts (create_app), so an invalid value stops startup.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused/unused")
+    monkeypatch.setenv("MERCHANT_API_KEYS", '{"validation-merchant": "validation-only-key-at-least-24"}')
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=None)
+    assert name.lower() in str(error.value)
