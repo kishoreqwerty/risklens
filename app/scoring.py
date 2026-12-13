@@ -233,6 +233,21 @@ class ModelService:
                  options["shadow"].name if options["shadow"] else "none")
         return cls(bundle=bundle, policy=policy, **options)
 
+    def describe(self) -> dict:
+        """What this process serves (GET /health/model; scripts/model_promote.py). No secrets or file contents."""
+        if self.bundle is None:
+            return {"status": "unavailable", "reason": self.unavailable_reason, "model_version": None,
+                    "anomaly_policy": "enabled" if self.anomaly_policy_enabled else "shadow",
+                    "feature_source": self.primary.name}
+        manifest = self.bundle.manifest
+        return {"status": "loaded", "reason": None, "model_version": self.bundle.version,
+                "identity_sha256": manifest.get("identity_sha256"),
+                "feature_schema_version": manifest.get("feature_schema_version"),
+                "fraud_review_threshold": self.policy.fraud_review_threshold,
+                "anomaly_review_threshold": self.policy.anomaly_review_threshold,
+                "anomaly_policy": "enabled" if self.policy.anomaly_policy_enabled else "shadow",
+                "feature_source": self.primary.name, "bundle_directory": self.bundle.directory.name}
+
     def _fallback(self, status, reason, as_of=None, source=None, shadow=None):
         provenance = {}
         if self.bundle is not None:

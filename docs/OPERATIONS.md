@@ -83,6 +83,31 @@ The API reads MODEL_* settings when its container is created. After changing the
 
 `MODEL_NOT_CONFIGURED`: set MODEL_BUNDLE_PATH to a folder under `artifacts/models/` and recreate the API. `MODEL_LOAD_FAILED`: run `docker compose logs api | grep -i model` for the validation error (checksum, schema, feature count or threshold). Retrain or restore the bundle. Set MODEL_REQUIRED=true if the service should refuse to start without a valid model. Changing the bundle or thresholds affects new transactions only; retries keep their stored decision.
 
+## Model promotion and rollback (Phase 7)
+
+The scoring model is a versioned bundle under `artifacts/models/<model_version>/`. The API loads it at startup from `MODEL_BUNDLE_PATH`; with no path, decisions are rules-only (the default). The Isolation Forest stays in shadow mode (scores recorded, decisions unaffected) unless `MODEL_ANOMALY_POLICY_ENABLED=true`. Promotion keeps that mechanism: the API is recreated with the new path. `scripts/model_promote.sh` adds a validation gate before the switch, a verification after it, and a history used for rollback. Retraining, MLflow and the investigation agent are out of scope.
+
+```sh
+./scripts/model_promote.sh status                                        # 1. what the API serves now
+./scripts/model_promote.sh validate artifacts/models/<candidate_version> # 2. the API's own startup checks
+./scripts/model_promote.sh promote  artifacts/models/<candidate_version> # 3. validate -> recreate -> verify -> record
+#    then set MODEL_BUNDLE_PATH=artifacts/models/<candidate_version> in .env (the script warns until you do)
+./scripts/model_promote.sh rollback                                      # 4. back to the bundle before the last promotion
+```
+
+- **Status:** `GET /health/model` (also `curl -fsS http://127.0.0.1:8000/health/model`) reports `status` (`loaded`, or `unavailable` with `MODEL_NOT_CONFIGURED` / `MODEL_LOAD_FAILED`), `model_version`, `identity_sha256`, the thresholds in effect and `anomaly_policy` (`shadow` / `enabled`). A healthy `/health/ready` alone does not show this: an API whose bundle failed to load is ready but serves rules-only.
+- **Validate** runs `python -m scripts.model_promote validate <dir>` in the API image: the same `ModelService` startup code, with `MODEL_REQUIRED=true`. It checks artifact checksums, the feature schema and names, model shapes, a probe score and the review thresholds (manifest or `MODEL_*_THRESHOLD` overrides). It prints the version and thresholds, or `INVALID candidate <dir>: <reason>` with exit 1. The candidate must be under `artifacts/`, the only directory mounted into the API.
+- **Promote:**
+  - A candidate that fails validation is **refused before the API is touched**. It prints `REFUSED: … The API was not touched; it still serves <version>` and exits 1, so the current model keeps scoring.
+  - A valid candidate is deployed with `MODEL_BUNDLE_PATH=<dir> docker compose up -d --wait api`, then the script checks that `/health/model` reports the candidate's version.
+  - If it does not, the script recreates the API with the previous bundle, verifies that, and exits 1.
+  - Each switch is appended to `artifacts/model-promotions.jsonl` (`PROMOTION_LOG`): time, operator, from/to path and version.
+- **Rollback:** reverses the most recent promotion still in effect: the bundle that served before it, or rules-only if there was none. The previous bundle is validated again before switching. Repeated rollbacks walk back further.
+- **Downtime:** recreating the API container interrupts it. The drill measured 2.5–2.8 s of failed readiness polls per switch, and 9–10 s per command. Clients should retry with the same `Idempotency-Key`; a retry is never re-scored. A refused candidate causes no outage.
+- **What never changes:** stored decisions keep the model version, scores and thresholds they were made with. A promotion or rollback affects new transactions only, and idempotent retries return the stored decision.
+- **Persisting the choice:** `MODEL_BUNDLE_PATH=<dir> docker compose up` applies to that command only. Set the same value in `.env` so a later `docker compose up` (for example after a code rebuild) keeps the promoted bundle. The script never edits `.env`; it warns while `.env` differs.
+- **Drill:** `./scripts/model_promotion_drill.sh` (about 75 s) runs the whole procedure against a disposable Compose project (`risklens-promo-<id>`: its own db, API, network, volume and free port) with two throwaway bundles and two invalid candidates. It removes everything afterwards (`KEEP=1` keeps it). It never touches the development stack, `artifacts/models` or the live ledger.
+
 ## Many stale_features or invalid_features decisions
 
 `FEATURE_SNAPSHOT_BEHIND_EVENT` means clients send occurred_at more than MODEL_FEATURE_MAX_LAG_SECONDS ahead of the database clock. Check client clocks. `HISTORY_LIMIT_EXCEEDED` means an account has more than MODEL_HISTORY_MAX_ROWS transactions in 30 days. `CURRENCY_NOT_IN_FEATURE_CONTRACT` means the model only covers USD. All of these fall back to the rule decision.

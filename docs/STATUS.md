@@ -432,6 +432,60 @@ A rebuild with freshly pulled base images gave the same baseline: upstream had n
 - Base images are referenced by tag, not digest, so results can change when upstream republishes.
 - The development stack still runs the previous images until it is rebuilt.
 
+### 10. Model promotion and rollback (2026-12-13, in the working tree, not committed)
+
+Spec item 5 asks for "a model promotion/rollback procedure" and to "use shadow scoring to evaluate changes". The procedure is done. **Evaluating a candidate by shadow scoring (running it beside the serving model on live traffic) is not done:** candidates are validated offline before the switch, and the Isolation Forest's existing shadow mode is unchanged.
+
+**What exists now** (reusing versioned bundles under `artifacts/models/`, `MODEL_BUNDLE_PATH` and an API recreate):
+- **`GET /health/model`:** which bundle the process serves (status, version, identity hash, thresholds, Isolation Forest mode). `ModelService.describe()` provides it.
+- **`scripts/model_promote.py`:**
+  - `validate`: the API's startup code with `MODEL_REQUIRED=true`;
+  - `status` / `verify`: read `/health/model`;
+  - `record` / `previous`: an append-only promotion log, from which rollback undoes the latest promotion still in effect.
+- **`scripts/model_promote.sh`** (`status | validate | promote | rollback`): refuses an invalid candidate before touching the API; deploys with `MODEL_BUNDLE_PATH=<dir> docker compose up -d --wait api`; verifies the served version; restores the previous bundle automatically if verification fails; warns when `.env` would revert the choice on a later `docker compose up`. It never edits `.env`.
+- **`scripts/model_promotion_drill.sh`** with `scripts/model_promotion_drill.py`: the drill below.
+- **Unchanged:** the rules-only default (no bundle means `MODEL_NOT_CONFIGURED`) and Isolation Forest shadow mode (`anomaly_policy_enabled=false` on every scored decision).
+
+**Drill** (`./scripts/model_promotion_drill.sh`, 2026-12-13 04:05 UTC; a second full run also passed):
+- **Setup:**
+  - a disposable Compose project `risklens-promo-<id>` (its own db and API containers, network and data volume, API on a free port);
+  - the real `scripts/model_promote.sh`;
+  - two disposable bundles built with the test recipe (seeds 11 and 22), plus two invalid candidates derived from B: one tampered artifact and one with a different feature schema;
+  - each stage submits a fresh transaction through `POST /v1/transactions`.
+
+| Stage | Command (exit, wall time; measured outage) | Transaction: model status / version | Fraud probability | Anomaly score (shadow) |
+|---|---|---|---|---|
+| 0, default | none | unavailable, `MODEL_NOT_CONFIGURED` | — | — |
+| 1 | `promote bundle-a` (0, 10.3 s; 2.80 s) | scored / `drill-model-a-<id>` | 0.99787 | 0.7117 |
+| 2 | `promote bundle-b` (0, 9.8 s; 2.57 s) | scored / `drill-model-b-<id>` | 0.99826 | 0.6647 |
+| 3 | `rollback` (0, 9.6 s; 2.58 s) | scored / `drill-model-a-<id>` | 0.99787 | 0.7117 |
+| invalid | `promote invalid-checksum` (1, 2.0 s; 0 s) | scored / `drill-model-a-<id>` | 0.99787 | 0.7117 |
+| invalid | `promote invalid-schema` (1, 1.8 s; 0 s) | scored / `drill-model-a-<id>` | 0.99787 | 0.7117 |
+
+- **Verification at each stage:** `/health/model` reported the expected version after every switch (rules-only at stage 0). The promotion log recorded `rules-only → A`, `A → B` and a rollback `B → A`.
+- **Reread after rollback:** the three stage 1–3 transactions were reread through `GET /v1/transactions/{id}` and from SQL. Their stored decisions (model version, fraud probability, anomaly score, threshold and reasons) are **identical** to the original responses: B's transaction still shows B after the rollback.
+- **Invalid candidates:** both were **refused before the API was touched**, with clear reasons:
+  - `INVALID candidate …/invalid-checksum: ValueError: Checksum mismatch for artifact xgboost; refusing to load`;
+  - `INVALID candidate …/invalid-schema: BundleValidationError: Bundle feature schema does not match the serving contract`;
+  - each followed by `REFUSED: … The API was not touched; it still serves drill-model-a-<id>`.
+
+  In both cases the API container was not recreated (same ID and start time), `/health/model` still reported A, and the next transaction was **scored by A** (status `scored`, A's version and probability). That is checked on the persisted decision, not only on API health.
+- **Downtime:** each successful switch recreates the API container. Readiness polls every 0.1 s failed for 2.6–2.8 s (longest gap) per switch; a refused candidate caused no outage.
+- **Clean-up:** the project, its image, volume and bundle directories were removed (0 left). The development stack, `artifacts/models` (two bundles unchanged) and the live ledger were not touched.
+
+**Tests:**
+- `tests/test_model_promotion.py` (10 new): `/health/model` for rules-only, a loaded bundle and a load failure; `validate` for a valid bundle and for checksum, schema, missing-threshold and missing-directory failures; `verify` (a mismatch and `MODEL_LOAD_FAILED` are not "rules-only"); `previous` undoing promotions in order down to rules-only.
+- With the existing model tests (`test_scoring`, `test_api_models`, `test_model_policy`, `test_ml_pipeline`): 54 passed.
+- `ruff check .`: clean.
+- **Full backend suite: 323 passed, 1 skipped** (the disabled paid live test) in 62.0 s; it includes the image-scan policy tests from section 9.
+
+**Limitations:**
+- **No zero-downtime switch:** about 3 s of unavailability per promotion; clients retry.
+- **No shadow evaluation of a candidate on live traffic** (see above).
+- **The deployed choice persists only once `.env` is updated:** the script warns but does not edit `.env`.
+- **The drill bundles are tiny synthetic models,** not fraud models; the drill exercises the mechanism, not model quality.
+- **Not exercised against the development API:** the procedure was not run against the development API or its bundles.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -449,7 +503,7 @@ A rebuild with freshly pulled base images gave the same baseline: upstream had n
   - sustained or long load at higher rates, with published dispatch lateness;
   - backup/restore verification: done as a repeatable drill (section 8); no point-in-time recovery or scheduled backups;
   - container image scanning: done (section 9); both images pass (0 fixable HIGH/CRITICAL); unfixed findings reported;
-  - a model promotion/rollback procedure;
+  - a model promotion/rollback procedure: done with a drill (section 10); shadow evaluation of candidates on live traffic not done;
   - a final runbook, limitations section and demo script.
 - **Analyst sign-in:**
   - verified only with Dex locally;

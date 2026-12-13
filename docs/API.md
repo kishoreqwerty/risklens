@@ -320,9 +320,19 @@ content-type: application/json
 
 The limits do not apply to `/health/*`, `/auth/*` (no merchant yet) or `/v1/whoami` (an analyst may not have chosen a merchant). If the rate counter cannot be updated, a limited route returns 503, like any other database failure on these routes.
 
-## GET /health/live and /health/ready
+## GET /health/live, /health/ready and /health/model
 
 Liveness checks the API process. Readiness checks the database schema is reachable.
+
+`GET /health/model` (Phase 7) reports the scoring model this API process serves. It needs no authentication and contains no secrets:
+
+```json
+{"status": "loaded", "reason": null, "model_version": "fraud-txn-features-v1-61b6f9ff0483", "identity_sha256": "61b6…",
+ "feature_schema_version": "txn-features-v1", "fraud_review_threshold": 0.0325, "anomaly_review_threshold": 0.5096,
+ "anomaly_policy": "shadow", "feature_source": "postgres", "bundle_directory": "fraud-txn-features-v1-61b6f9ff0483"}
+```
+
+Without a bundle it reports `{"status": "unavailable", "reason": "MODEL_NOT_CONFIGURED", "model_version": null, …}`; after a failed load, `"reason": "MODEL_LOAD_FAILED"`. Used by `scripts/model_promote.sh` to verify a promotion or rollback (docs/OPERATIONS.md).
 
 ## Pending event contract
 

@@ -219,6 +219,13 @@ def create_app(settings: Settings | None = None):
     def live():
         return {"status": "ok"}
 
+    @app.get("/health/model")
+    def model_health():
+        """The scoring model this API process serves: status (loaded / unavailable with MODEL_NOT_CONFIGURED or
+        MODEL_LOAD_FAILED), version, identity hash, thresholds and Isolation Forest mode (shadow unless enabled).
+        Used by scripts/model_promote.py to verify a promotion or rollback. No secrets."""
+        return models.describe()
+
     @app.get("/health/ready")
     def ready():
         with database() as connection:
