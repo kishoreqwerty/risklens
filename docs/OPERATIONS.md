@@ -633,6 +633,45 @@ PHASES="kafka-outage" KEEP_STACK=1 sh scripts/reliability_check.sh
 
 Phases: `baseline`, `kafka-outage` (Kafka paused 10 s), `restarts` (publisher, case consumer and feature worker restarted), `postgres-outage` (paused 5 s), `redis-outage` (paused 10 s), each under synthetic load with 10 % duplicate retries, followed by a bounded drain (outbox empty, every review/block decision has its case, every feature partition reports a fresh watermark); `feedback` (three concurrent dispositions per case: two identical, one conflicting); `jobs` (duplicate investigation requests while the worker restarts); `verify` (one row per idempotency key, one outbox event and one Kafka event per transaction, one case per review/block decision, no dead letters). Limits: `SECONDS_PER_PHASE` (30, max 120), `CONCURRENCY` (8, max 32), `RATE` (80 requests/s), `OUTAGE_SECONDS` (10). Before each phase it stops if the host 1-minute load exceeds `MAX_LOAD` (default: CPU count) or containers use more than `MAX_MEM_PCT` (85) % of Docker's memory. Results (JSON per phase, events and full service logs) go to a temporary directory it prints. Results are local measurements on a shared laptop, not capacity figures; see docs/STATUS.md.
 
+### Sustained load and recovery (Phase 7, spec item 3)
+
+`MODE=sustained` runs one open-loop sustained run on the same disposable stack, with the **HTTP rate limiter on** (the API default, 1,200 requests per 60 s per merchant), instead of the phases above. The driver is `scripts/sustained_load.py`. Run it from an image built from the working tree, so the development `risklens-api` image is not touched:
+
+```sh
+docker build -t risklens-rel/api:local .
+# Smoke test: the only size allowed on the shared Docker VM (~3 minutes; steady state <= 120 s)
+MODE=sustained RELIABILITY_IMAGE=risklens-rel/api:local ./scripts/reliability_check.sh
+# Sustained measurement: on a dedicated or approved host only
+SUSTAINED_APPROVED_HOST=1 MODE=sustained RELIABILITY_IMAGE=risklens-rel/api:local \
+  WARMUP_SECONDS=60 STEADY_SECONDS=1800 PAUSE_SECONDS=30 RECOVERY_SECONDS=120 MAX_LOAD=<host CPUs> \
+  ./scripts/reliability_check.sh
+```
+
+- **Workload** (defined before running):
+  - 4 merchants × `RATE_PER_MERCHANT` (12) requests/s = **48 requests/s offered**. That is 60% of each merchant's rate limit, so any 429 is unexpected and visible.
+  - Fixed open-loop schedule, mix 84% new transactions, 5% idempotent retries, 10% reads (case list and transaction by ID), 1% investigation requests (20% of them repeat an earlier case).
+  - 32 client threads, 10 s request timeout; rules-only scoring, API pool 5, one uvicorn worker, fake investigation worker (2 jobs at a time).
+  - Phases: warm-up, steady state, a pause of the **case consumer** (`docker pause`) while traffic continues, recovery, then drain (bounded at 180 s).
+  - `STEADY_SECONDS` above 120 is refused unless `SUSTAINED_APPROVED_HOST=1`.
+- **Measured:**
+  - offered and achieved requests/s;
+  - status counts, timeouts, and expected refusals (`QUEUE_FULL`) versus unexpected responses;
+  - p50/p95/p99/max latency per request kind;
+  - **client dispatch lateness** (actual minus scheduled send time).
+  - **Sampled every second:** unpublished outbox events, review cases behind, the case consumer's **processing backlog** (topic high watermark minus events it has processed), Kafka **committed lag** for both consumer groups (it trails processing because commits are asynchronous), and investigation queue depth.
+  - Steady-state and recovery figures are computed for separate windows.
+- **Pass criteria:**
+  - achieved ≥ 95% of offered;
+  - 0 unexpected responses, 0 timeouts, 0 rate-limited requests;
+  - dispatch lateness p99 ≤ 100 ms;
+  - new-transaction p99 ≤ 250 ms;
+  - steady backlog and committed lag ≤ 250, with no upward trend;
+  - processing and committed lag caught up (≤ 25) within 60 s of resuming;
+  - drained after traffic; 0 dead letters.
+- **Reconciliation:** `verify` (every accepted key stored exactly once, one decision event each and none duplicated on the topic, one case per review/block decision, 0 dead letters) and `verify-jobs` (one job per requested case, duplicate requests got the same job, every accepted job ID exists, all completed).
+- **Results:** `sustained.json` (report and criteria), `sustained-requests.jsonl`, `sustained-samples.json`, `verify*.json`, `stats-steady.txt`, `events.log`, and `diagnostics.txt` if the run timed out or failed, in the printed results directory.
+- **Exit code:** 0 only when every criterion and both reconciliations pass. The driver is stopped after traffic plus 300 s (`timeout -s INT`), and diagnostics are captured.
+
 ## Before public deployment
 
 Done locally in Phase 7: individual analyst sign-in with per-merchant roles (needs a real identity provider and HTTPS to deploy, see above), dependency vulnerability scans in CI. Still to add: TLS, rate limits, request size limits, PostgreSQL connection pooling (the API opens one connection per request), bounded request/worker concurrency and backpressure, secret management, backup/restore verification, container scanning, durable tracing. Keep the database private. Use only synthetic/anonymized authorized data.

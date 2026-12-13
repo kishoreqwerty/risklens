@@ -546,6 +546,78 @@ This completes spec item 5's "use shadow scoring to evaluate changes". It reuses
 - The drill models are tiny synthetic bundles, and the comparison covers 27 transactions; it shows the mechanism, not candidate quality.
 - No automated promotion decision is derived from the report.
 
+### 12. Sustained load and recovery (2026-12-13, in the working tree, not committed)
+
+Spec item 3: "Run sustained load with published workload and hardware details. Measure p50/p95/p99 and client dispatch lateness." **The harness is done and was verified with two smoke runs on the shared Docker VM. The sustained measurement itself is pending:** no dedicated or approved host was available, and the shared VM is limited to smoke runs by design.
+
+**What was built** (extending the reliability harness):
+- `MODE=sustained` in `scripts/reliability_check.sh`, with the same disposable stack, resource guard, per-run names and clean-up, plus:
+  - the HTTP rate limiter left on, and 4 merchants;
+  - a gate refusing `STEADY_SECONDS` > 120 unless `SUSTAINED_APPROVED_HOST=1`;
+  - a timed pause of the case consumer;
+  - diagnostics capture on timeout or failure;
+  - a mid-run `docker stats` snapshot.
+- `scripts/sustained_load.py`:
+  - an open-loop fixed schedule that records dispatch lateness and latency per request kind;
+  - a 1 s sampler (outbox backlog, cases behind, the case consumer's processing backlog, Kafka committed lag for both groups, investigation queue depth);
+  - separate steady-state and recovery windows, and pass criteria;
+  - `verify-jobs`.
+- `RELIABILITY_IMAGE` selects an image built from the working tree, so the development image is not touched.
+- `tests/test_sustained_load.py`, 7 tests: the schedule's exact offered rate and mix, a healthy run passing, each failure caught by its own criterion, and `QUEUE_FULL` counted as expected while other errors count as unexpected.
+- **Two bugs found and fixed while building it:**
+  - float drift in the schedule added one slot per merchant;
+  - the first catch-up metric used 5 s windows starting after the resume, which missed the burst entirely and understated recovery as 43.8 events/s.
+
+**Workload** (defined before the runs; the spec gives no numeric target):
+- 4 merchants × 12 requests/s = **48 requests/s offered**, open loop. That is 60% of the rate limit of 1,200 per 60 s per merchant.
+- Mix: 84% new transactions, 5% idempotent retries, 10% reads, 1% investigation requests (20% repeats).
+- 32 client threads, 10 s timeout.
+- Rules-only scoring with PostgreSQL features, API pool 5, one uvicorn worker, fake investigation worker (concurrency 2).
+- Smoke phases: 15 s warm-up, **60 s steady state**, case consumer paused 15 s, 45 s recovery, then drain.
+- Pass criteria: as listed in docs/OPERATIONS.md, "Sustained load and recovery".
+
+**Host:** Apple M5 Pro, 15 CPUs; Docker Desktop VM with 15 CPUs and 7.7 GiB (8,318,844,928 bytes), shared with other projects. At the guard checks the host 1-minute load was 2.7–3.8 and Docker memory 36%. Mid-steady, the API used 8.7–11.3% CPU and 65 MiB, and Kafka 505 MiB.
+
+**Smoke results, run 2** (2026-12-13 05:08 UTC, final driver; run 1 at 05:04 gave the same figures within noise and also passed):
+
+| Measure | Steady state (60 s) | Recovery (consumer paused 15 s, then 45 s) |
+|---|---|---|
+| Offered / achieved requests/s | 48.0 / **48.0** (6,480 scheduled, 6,480 completed overall) | 48 / 48 |
+| New transactions | 2,412 × 201; p50 / p95 / p99 / max **3.2 / 6.5 / 13.5 / 52 ms** | 2,461 × 201; 3.1 / 6.0 / 10.6 / 55 ms |
+| Idempotent retries | 135 × 200 (replays); p99 11.0 ms | — |
+| Reads | 305 × 200; p99 13.6 ms | — |
+| Investigation requests | 29: 20 × 202 new, 9 × 200 existing; p99 10.7 ms | — |
+| Dispatch lateness (client) | p50 0.38 / p95 3.1 / p99 **4.6 ms** (max 13.8 ms overall) | — |
+| Timeouts / unexpected / expected refusals / 429 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Outbox unpublished (max / mean) | 10 / 3.8 | — |
+| Case consumer processing backlog (max / mean) | 10 / 0.6, no upward trend (first-third mean 0.8, last 0.2) | peak **601** |
+| Kafka committed lag (max), case / feature group | 9 / 8 | case group peak 605 |
+| Case consumer throughput | 40 events/s (equal to inflow; not capacity) | **631 events/s** in the first second after resume |
+| Time from resume to caught up | — | processing **1.0 s**; committed lag **5.0 s** |
+| Investigation queue (max waiting) | 1 | — |
+
+- **After traffic:** drained in 1.0 s, 0 dead letters, 0 service restarts, and no warnings or errors in the service logs.
+- **Reconciliation:**
+  - `verify`: 5,474 accepted keys, 5,474 transactions (at most one per key, 0 missing), 5,474 decision events (all published, 0 redeliveries on the topic), 845 cases for 845 review/block decisions, case consumer processed 5,474, 0 dead letters.
+  - `verify-jobs`: 72 investigation requests, 54 new and 18 repeats; 54 jobs, one per case; every returned job ID exists; repeats got the same job; all 54 completed after 1 attempt.
+- **Accounting:** retries 135 (all replayed); expected refusals 0; unexpected errors 0; dead letters 0.
+
+**How to read this:**
+- Throughput equals the offered 48 requests/s because the load is open-loop at that rate. It is what was observed at that load on this shared VM, not capacity.
+- The 631 events/s is a one-second catch-up burst on a 601-event backlog, so it is a lower bound on the consumer's processing rate here, not a sustained figure. Throughput with the asynchronous commits was not separately measured at a higher sustained inflow.
+- The committed lag trails processing by up to about 5 s because offsets are committed asynchronously. Both are reported.
+
+**Regression:** `ruff check .` clean; **full backend suite 338 passed, 1 skipped** (the disabled paid live test), including the 7 new tests. The existing reliability phases are unchanged: the default `MODE` is still `reliability`, with the limiter off and two merchants.
+
+**Pending, and not claimed:**
+- **The sustained measurement on a dedicated or approved host.** The tested command is in docs/OPERATIONS.md (`SUSTAINED_APPROVED_HOST=1 … STEADY_SECONDS=1800`).
+- Long-run behaviour: memory growth, connection or pool exhaustion over time, rate-limit window boundaries at higher rates.
+- Higher offered rates or a search for capacity.
+- Scoring with a model bundle (the runs were rules-only).
+- More than one API worker.
+- The pause of a worker rather than the case consumer.
+- Clock skew between the host (pause timestamps) and the driver container (sample timestamps); on Docker Desktop they share the host clock, but this is not verified.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -560,7 +632,7 @@ This completes spec item 5's "use shadow scoring to evaluate changes". It reuses
 - **Phase 7 specification items not done:**
   - PostgreSQL connection pooling: done for the API (section 5); not configurable, no connection check on borrow, not load-tested;
   - request size limits and per-merchant API rate limits: done (section 6); investigation job backpressure: done (section 7); worker concurrency is bounded by the existing `INVESTIGATION_WORKER_CONCURRENCY`;
-  - sustained or long load at higher rates, with published dispatch lateness;
+  - sustained load: harness and two smoke runs done (section 12); the sustained measurement on a dedicated or approved host is pending;
   - backup/restore verification: done as a repeatable drill (section 8); no point-in-time recovery or scheduled backups;
   - container image scanning: done (section 9); both images pass (0 fixable HIGH/CRITICAL); unfixed findings reported;
   - a model promotion/rollback procedure: done with a drill (section 10); candidate shadow scoring: done (section 11);
