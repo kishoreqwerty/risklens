@@ -309,6 +309,7 @@ def test_live_cli_defaults_to_the_newest_manifest_and_refuses_before_any_provide
     # opt-in set but the current 85,000 budget. A dummy key and an unreachable base URL guarantee that
     # nothing could reach a provider even if the gate failed.
     from evaluation import run
+    monkeypatch.setenv("DATABASE_URL", os.environ["TEST_DATABASE_URL"])
 
     for name, value in {"RUN_LIVE_EVAL": "1", "OPENAI_LIVE_ENABLED": "true", "INVESTIGATION_LIVE_TOKEN_BUDGET": "85000",
                         "OPENAI_API_KEY": "test-not-a-key", "OPENAI_BASE_URL": "http://127.0.0.1:9/v1",
