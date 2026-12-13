@@ -14,3 +14,7 @@ prompts-local
 # Raw datasets and trained artifacts are mounted at run time, not baked into the image.
 data
 artifacts
+
+# Database backups are never baked into an image.
+*.dump
+backups/

@@ -329,6 +329,73 @@ docker compose --profile streaming up -d --build publisher
 - **Feedback events stay pending.** `case.disposition_changed` events wait in the outbox until the publisher runs (streaming profile). Dispositions themselves are already committed.
 - **Polling and URL settings** are build-time Vite variables (`dashboard/.env.local`, git-ignored): `VITE_API_BASE_URL` (default `/api`), `VITE_POLL_INITIAL_MS` (1000), `VITE_POLL_MAX_MS` (10000), `VITE_POLL_TIMEOUT_MS` (300000), `VITE_PAGE_SIZE` (20). Never put a key in these: anything `VITE_*` is compiled into public JavaScript.
 
+## Backup and restore (Phase 7)
+
+Two databases hold state:
+- **`risklens`:** transactions, cases, dispositions, audit records, jobs, analyst sessions, rate-limit counters and the retrieval index.
+- **`risklens_ledger`:** paid-call accounting.
+
+Back up both, with `pg_dump` in custom format. Keep dumps outside the repository in a private directory: `*.dump` and `backups/` are ignored by Git and Docker as a safety net, but the dumps contain all business data. Credentials stay in `.env`; nothing below prints them.
+
+**Drill (repeatable, disposable).** Rerun it after any schema change:
+
+```sh
+./scripts/recovery_drill.sh        # needs the risklens-api and risklens-postgres images; ~30 s
+KEEP_DUMPS=1 ./scripts/recovery_drill.sh   # keep the two dumps in the printed results directory
+```
+
+It creates its own source server, destination server and API (`risklens-drill-<id>-*`), and removes them at the end. It never touches the development stack or the real ledger. It:
+- seeds the source and records the expected values;
+- runs `pg_dump`, then restores into a fresh database on the other server;
+- checks that a non-empty destination is refused and that a truncated dump fails without leaving anything behind;
+- compares row-level fingerprints of 14 tables;
+- verifies the restored case, attribution, investigation, audit record and merchant isolation through a real API;
+- repeats the backup and restore with a disposable ledger (totals, rows, settlement, protections).
+
+Results go to a private temporary directory (`summary.json`, `*-verify.json`, `events.log`). The exit code is 0 only if every check passed.
+
+**Backup** (development Compose stack; the application can keep running, because `pg_dump` takes a consistent snapshot):
+
+```sh
+mkdir -p ~/risklens-backups && chmod 700 ~/risklens-backups
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+docker compose exec -T db pg_dump -U risklens -d risklens        -Fc --no-owner > ~/risklens-backups/risklens-$TS.dump
+docker compose exec -T db pg_dump -U risklens -d risklens_ledger -Fc --no-owner > ~/risklens-backups/risklens_ledger-$TS.dump
+docker compose exec -T db pg_restore --list < ~/risklens-backups/risklens-$TS.dump > /dev/null && echo "archive readable"
+```
+
+Take the two dumps together and record the time: anything the ledger charged after `$TS` is missing from a restore (see "After a real recovery").
+
+**Restore into a fresh, empty database.** Never restore over an existing database:
+
+```sh
+docker compose stop api investigation-worker publisher cases features 2>/dev/null   # no writers during recovery
+docker compose exec -T db createdb -U risklens risklens_restored
+# Must print 0; any other number means the target is not empty: stop.
+docker compose exec -T db psql -U risklens -d risklens_restored -At -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND c.relkind IN ('r','v','m','S','p','f')"
+docker compose exec -T db pg_restore -U risklens -d risklens_restored --exit-on-error --single-transaction --no-owner < ~/risklens-backups/risklens-<TS>.dump
+```
+
+`--exit-on-error --single-transaction` makes any error fail the whole restore and leave the target empty, as the drill checks with a truncated dump. Restore the ledger the same way, into a fresh `risklens_ledger_restored`. Then point the services at the restored databases: set the database name in `DATABASE_URL` and `LIVE_LEDGER_DATABASE_URL`, or restore on a new server under the original names.
+
+**Verify before reopening:**
+1. `docker compose run --rm api python -m app.database` should apply nothing and exit 0: the restored `schema_migrations` lists every migration, and a changed migration file would make it fail.
+2. Start the API. `curl -fsS http://127.0.0.1:8000/health/ready` should print `{"status":"ready"}`.
+3. Read a case you know with its merchant key: `GET /v1/cases/<id>` and `/history` should show the expected status, version, `disposition_by` and audit record. Another merchant's key should get 404.
+4. With live workers still disabled, check the restored ledger read-only: `docker compose run --rm --no-deps -T api sh -c "$LEDGER python -m investigation.budget status"` (`$LEDGER` as defined under "Live-call budget rules", with the restored database name).
+
+**After a real recovery: reconcile the ledger before enabling paid workers.** A restored ledger only knows the charges up to the backup. Calls made after it are missing, so the cumulative cap would otherwise allow that spending again.
+1. Keep paid calls off until this is done: `OPENAI_LIVE_ENABLED=false`, or `INVESTIGATION_PROVIDER=fake`/`disabled` for the worker. The live comparison runner also refuses on its own, because the ledger no longer matches its frozen manifest.
+2. Read the restored ledger's last call (`SELECT max(created_at) FROM ledger_calls`) and its charged total.
+3. Find spending after that time. Use the provider's usage dashboard for that period, live `provider_calls` rows in the job database newer than it (if the job database was not restored from the same backup), and run reports under `artifacts/`.
+4. Convert any unsettled reservations restored from an in-flight request into full charges: `python -m investigation.budget settle-stale`. This never frees budget.
+5. Record the missing spending as one explicit, append-only adjustment. In one transaction:
+   - `INSERT INTO ledger_adjustments (ledger_id, kind, tokens, source, note) VALUES ('openai-live', 'historical_carryover', <tokens>, 'recovery-<date>', '<evidence>')`;
+   - `UPDATE ledger_accounts SET charged_tokens = charged_tokens + <tokens> WHERE ledger_id='openai-live'`.
+
+   If the amount cannot be established, lower `INVESTIGATION_LIVE_TOKEN_BUDGET` to the restored charged total until it can. Never raise the cap to compensate.
+6. Only then re-enable paid workers, and re-freeze any live comparison manifest.
+
 ## Docker is very slow or services turn unhealthy
 
 Check `docker stats --no-stream`. All Compose projects share one Docker Desktop VM (here 15 CPUs and 8 GB). During Phase 3 verification, unrelated containers in other projects used most of the CPU and memory. Docker commands took minutes, and one PostgreSQL backend was terminated by signal 13, which triggered automatic crash recovery (no data lost; verified by checksums). Stop unrelated projects, or give Docker Desktop more resources, before measuring.

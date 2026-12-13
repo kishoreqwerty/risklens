@@ -23,3 +23,7 @@ prompts-local/
 # secret, and the generated analyst passwords. Never committed.
 dex/config.local.yaml
 dex/local-analysts.txt
+
+# Database backups (docs/OPERATIONS.md, "Backup and restore"): keep them outside the repository; never committed.
+*.dump
+backups/

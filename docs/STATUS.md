@@ -297,6 +297,52 @@ The spec asks for "backpressure" without limits. Choices made are marked "Chosen
 - Every admission takes one global lock, which is fine at investigation rates but not measured under load.
 - Bounded worker concurrency was already a setting (`INVESTIGATION_WORKER_CONCURRENCY`, default 2) and is unchanged.
 
+### 8. Backup and restore verification (2026-12-13, in the working tree, not committed)
+
+This is the backup/restore part of spec item 4 ("…backup/restore verification"); item 3 is sustained load.
+
+**What was built:**
+- `scripts/recovery_drill.sh` with its driver `scripts/recovery_drill.py`: a repeatable drill on a disposable stack (a source PostgreSQL server, a separate destination server and an API, all per-run containers on a per-run network; resource guard as in the reliability check).
+- `docs/OPERATIONS.md`, "Backup and restore": the exact commands for the Compose stack and the ledger reconciliation procedure.
+- `*.dump` and `backups/` added to `.gitignore` and `.dockerignore`.
+
+**Drill run, 2026-12-13 02:59 UTC** (PostgreSQL 16.16 with pgvector 0.8.7; fake provider; synthetic data; host load 3.6 of 15, Docker memory 34%). **All checks passed, exit 0**, and a repeat earlier in the session also passed.
+
+- **Seeded and recorded before backup:**
+  - transaction `458ec2a9…` (decision `review`, `AMOUNT_REVIEW_THRESHOLD`);
+  - case `1b4bb08e…`, after an analyst disposition: `in_review`, version 2, `confirmed_fraud`, `disposition_by` `analyst:drill.analyst@risklens.invalid`, with its `case.disposition_changed` audit record naming the analyst, issuer and role;
+  - a completed fake-provider investigation `110a2849…` (`completed`/`OK`, outcome `complete`);
+  - a second merchant with its own case.
+- **Application backup:** `pg_dump -Fc` of a 10,042,391-byte database gave a **104,957-byte dump** with 126 archive entries, in 0.10 s.
+- **Restore:** with `pg_restore --exit-on-error --single-transaction --no-owner` into a fresh `risklens_restored` on the other server, in **0.19 s**.
+- **Restore safety checks:**
+  - a second restore into the now non-empty database was refused (28 relations found), and pg_restore never ran;
+  - a dump truncated to half its size failed (pg_restore exit 1, "could not read from input file: end of file") and left 0 relations.
+- **Fingerprints:** row count plus md5 of every row, for 14 tables (104 rows, including transactions, cases, audit, outbox, jobs, provider calls, analyst tables, `schema_migrations`, the retrieval index and rate-limit counters): **identical** between source and restored.
+- **API on the restored database:** ready in 1.4 s. **26 checks over HTTP passed:**
+  - readiness;
+  - the case (status, version, disposition, analyst attribution, disposition time, decision and amount exactly as recorded);
+  - the investigation (status, reason, full result, versions);
+  - the audit record (payload and time);
+  - the transaction;
+  - merchant isolation: the other merchant gets 404 for the case and the investigation, the owner gets 404 for the other merchant's case, and each merchant reads its own;
+  - an unauthenticated request gets 401.
+- **Disposable ledger** (`drill-live`, created in throwaway databases on the drill's own servers):
+  - historical carry-over of 12,345 recorded through `LiveBudget.carry_over`, plus one call reserved at 3,000 and settled `ok` at 1,000 + 200;
+  - **dump 14,885 bytes; restored into a fresh database in 0.14 s;**
+  - **17 checks passed:** limit 50,000, charged 13,545, reserved 0, remaining 36,455, 1 call, 0 unsettled, and the split by basis are identical; account, call and adjustment rows are identical; the call is still settled.
+  - The restored triggers still refuse a charge decrease ("charged_tokens cannot decrease (13545 -> 13544)"), changing the settled call, deleting calls, updating the adjustment and `TRUNCATE`. Totals were unchanged after those attempts.
+- **Clean-up:** the drill's containers, network and dumps were removed (0 left). The development database, the real `risklens_ledger` and other Docker projects were not touched. Results were kept in a private temporary directory: `summary.json`, `*-expected.json`, `*-verify.json`, fingerprints and logs; no credentials.
+
+**Finding (pre-existing; not changed here):** updating `ledger_adjustments` is refused, but with the wrong message, `record "old" has no field "settled"`, instead of "adjustments are append-only". In `ledger_guard()`, PL/pgSQL evaluates `TG_TABLE_NAME = 'ledger_calls' AND OLD.settled` in full, also for adjustment rows, which have no `settled` column. The protection holds, before and after restore, but the message misleads. A fix needs a ledger migration (nested `IF`), which would change the real ledger's schema when applied, so it is left for a decision. The drill records the message it sees.
+
+**Limitations:**
+- Logical dumps only. There is no point-in-time recovery (WAL archiving) and no scheduled or off-host backups; anything after the last dump is lost, which is why the ledger must be reconciled (docs/OPERATIONS.md).
+- The drill uses a small synthetic database, so the timings do not predict restore time for large data.
+- Restores were verified on the same PostgreSQL major version (16) and image only.
+- Dumps are not encrypted by the tooling; keep them in a private location.
+- The drill verifies a restore into a fresh server's database; repointing the running Compose services at a restored database is documented but was not exercised against the development stack.
+
 ### Verification commands and results (2026-12-01)
 
 - **Backend (local CI replica: fresh pgvector PostgreSQL, Kafka 4.1.1, Redis 8.2.3):** `ruff check .` clean; **270 passed, 1 skipped** (the disabled paid live test), 54.8 s.
@@ -312,7 +358,7 @@ The spec asks for "backpressure" without limits. Choices made are marked "Chosen
   - PostgreSQL connection pooling: done for the API (section 5); not configurable, no connection check on borrow, not load-tested;
   - request size limits and per-merchant API rate limits: done (section 6); investigation job backpressure: done (section 7); worker concurrency is bounded by the existing `INVESTIGATION_WORKER_CONCURRENCY`;
   - sustained or long load at higher rates, with published dispatch lateness;
-  - backup/restore verification;
+  - backup/restore verification: done as a repeatable drill (section 8); no point-in-time recovery or scheduled backups;
   - container image scanning;
   - a model promotion/rollback procedure;
   - a final runbook, limitations section and demo script.
